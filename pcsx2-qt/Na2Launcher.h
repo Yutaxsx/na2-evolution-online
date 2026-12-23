@@ -13,21 +13,25 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 
 class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QScrollArea;
 class QTimer;
+class QVBoxLayout;
 
-// Start window of NA2 Evolution Online ([UI] RollbackLauncher = true, [Launcher] Game = NA2): find a match,
-// host or join one by IP address, or play offline. The game boots normally from the player's own disc image
-// and BIOS; in a match both controllers are shared from the first frame, menus included.
+// Start window of NA2 Evolution Online ([UI] RollbackLauncher = true, [Launcher] Game = NA2): open a room or
+// enter one from the list, find a match, host or join one by IP address, or play offline. The game boots
+// normally from the player's own disc image and BIOS; in a match both controllers are shared from the first
+// frame, menus included.
 //
-// "Find match" asks a meeting point (Na2Lobby, [Launcher] LobbyUrl) for another player who searches with
-// the same program, BIOS and disc image. Without that setting this window talks to no server at all; there
-// is no update check either.
+// Rooms are kept by a meeting point (Na2Lobby, [Launcher] LobbyUrl) and seen by the players who have the
+// same program, BIOS and disc image. Without that setting this window talks to no server at all; there is
+// no update check either.
 class Na2Launcher final : public QWidget
 {
 	Q_OBJECT
@@ -51,14 +55,26 @@ private:
 		Idle,
 		Preparing, // waiting for the public address of the socket (STUN)
 		Asking, // asking the meeting point
-		Hosting, // nobody was waiting: this player waits, in this window
+		Hosting, // this player's room is open: it waits, in this window
 		Booting, // found somebody: the game starts and connects
 		Playing,
+	};
+
+	/// What the player asked for.
+	enum class Intent
+	{
+		Quick, // "Find match": the oldest open room without a password, else a room of one's own
+		Create, // a room of one's own, with a password if the player gave one
+		Join, // a room chosen in the list
 	};
 
 	void onHost();
 	void onJoin();
 	void onSearch();
+	void onCreateRoom();
+	void onEnterRoom(Na2Lobby::Room room);
+	/// Checks that a search can start, takes the name from its field and starts.
+	void startSearch(Intent intent);
 	void onBrowseBios();
 	void onBrowseGame();
 	/// The game has ended (or never started): decides what happens next and shows this window.
@@ -91,7 +107,15 @@ private:
 	void endSession();
 	QString lobbyMessage(const QString& code) const;
 	void updateSearchText();
-	void pollStats();
+	/// Asks for the room list (and the numbers of players) if the player is at this window and it is time.
+	void pollRooms(bool now = false);
+	void showRooms(const std::vector<Na2Lobby::Room>& rooms);
+	/// Builds the rows of the list anew, or shows roomsNote() when there are none.
+	void rebuildRooms();
+	/// What an empty list says.
+	QString roomsNote() const;
+	void updateRoomAges();
+	bool canEnterRooms() const;
 	/// The player is at this window (it got the focus, the mouse came in).
 	void noteActivity();
 
@@ -107,8 +131,13 @@ private:
 	QCheckBox* m_fullscreen = nullptr;
 	QCheckBox* m_ping = nullptr;
 	QLineEdit* m_address = nullptr;
-	QLineEdit* m_room_code = nullptr;
+	QLineEdit* m_room_name = nullptr;
+	QLineEdit* m_room_pass = nullptr;
 	QPushButton* m_search_button = nullptr;
+	QPushButton* m_create_button = nullptr;
+	QLabel* m_rooms_title = nullptr;
+	QScrollArea* m_rooms_area = nullptr;
+	QVBoxLayout* m_rooms_layout = nullptr;
 	QPushButton* m_host = nullptr;
 	QPushButton* m_join = nullptr;
 	QPushButton* m_offline = nullptr;
@@ -126,13 +155,16 @@ private:
 	int m_heartbeat_chain = 0; // answers of an earlier chain of heartbeats set nothing
 	int m_hold = Na2Lobby::MAX_HOLD; // seconds the server may hold a waiting host's heartbeat; 0 = ask every 2 s
 	QTimer* m_monitor = nullptr; // while an online game runs
-	QTimer* m_stats_timer = nullptr; // who waits, while this window is idle
+	QTimer* m_second = nullptr; // the room list: asks for it when it is time, counts on the waiting times shown
 	Search m_search = Search::Idle;
+	Intent m_intent = Intent::Quick;
+	QString m_name; // of this player's room
+	std::string m_pass; // Na2Lobby::PassHash of the room to open or to enter, or empty
+	QString m_join_id; // Intent::Join: the room
 	int m_generation = 0; // answers of an earlier search are ignored
 	int m_port = 0; // local UDP port of the search socket
 	bool m_symmetric = false;
 	std::string m_search_ver;
-	bool m_search_hidden = false;
 	bool m_is_host = false;
 	QString m_room_id;
 	QString m_room_token;
@@ -145,7 +177,23 @@ private:
 	QElapsedTimer m_step_clock;
 	QElapsedTimer m_boot_clock;
 	QElapsedTimer m_activity_clock; // since the player last was at this window
-	QElapsedTimer m_stats_clock; // since the numbers of waiting players were last asked for
+	QElapsedTimer m_rooms_clock; // since the room list was last asked for
+	QElapsedTimer m_rooms_age_clock; // since the list that is shown arrived
+
+	// The room list.
+	struct RoomRow
+	{
+		Na2Lobby::Room room;
+		QLabel* age = nullptr;
+		QPushButton* enter = nullptr;
+	};
+	std::vector<RoomRow> m_room_rows;
+	std::vector<Na2Lobby::Room> m_rooms;
+	QString m_rooms_error; // why the list could not be read, if so
+	QString m_rooms_note_shown; // what the empty list says right now
+	bool m_rooms_known = false; // a list has arrived
+	bool m_rooms_due = false; // asked for at once, but the last request was a moment ago
+	bool m_rooms_unsupported = false; // the server is of a version without rooms
 	qint64 m_shown_seconds = 0;
 
 	// The running game.

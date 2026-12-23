@@ -17,8 +17,8 @@ class HTTPDownloader;
 class ProgressCallback;
 class QTimer;
 
-// Client for the meeting point of "Buscar partida" (tools/na2/lobby/worker.js). The server only brings two
-// players together; the match is a direct UDP connection between them. HTTPS only (plain HTTP for a test
+// Client for the meeting point of the match search and the room list (tools/na2/lobby/worker.js). The server
+// only brings two players together; the match is a direct UDP connection between them. HTTPS only (plain HTTP for a test
 // server on this PC), certificates are checked. Everything the server sends is treated as untrusted: each
 // field is checked against a fixed format before it is used.
 //
@@ -40,6 +40,7 @@ public:
 		int playing = 0; // matches running
 	};
 
+	/// The answer to opening or taking a room.
 	struct Quick
 	{
 		bool host = false;
@@ -52,16 +53,35 @@ public:
 		Counts counts; // host only (zeros from a server that does not tell)
 	};
 
+	/// An open room as the list shows it. No address: that comes only with taking the room.
+	struct Room
+	{
+		QString id;
+		QString name; // checked (ValidName) or empty
+		bool locked = false; // needs the password
+		int delay = 0;
+		int rollback = 0;
+		int age = 0; // seconds it has been waiting
+	};
+
+	struct List
+	{
+		std::vector<Room> rooms;
+		Counts counts;
+	};
+
 	struct Heartbeat
 	{
 		bool playing = false;
 		std::string guest; // "ip:port" the joiner comes from, empty while nobody joined
 		std::string guest_lan; // its address inside the home network (same public address), or empty
 		Counts counts;
+		bool has_rooms = false; // a waiting host is told the other open rooms (not by older servers)
+		std::vector<Room> rooms;
 	};
 
-	/// Result of a request: the value, or the server's reason code ("rate", "ip", "gone", "busy", "config",
-	/// "bad", "server") or "net" when the server could not be reached.
+	/// Result of a request: the value, or the server's reason code ("rate", "ip", "gone", "pass", "name",
+	/// "busy", "config", "bad", "server") or "net" when the server could not be reached.
 	template <typename T>
 	struct Result
 	{
@@ -78,10 +98,25 @@ public:
 	/// Server address from [Launcher] LobbyUrl, empty if none is set (or it is not HTTPS).
 	static std::string GetUrl();
 
-	/// Takes the oldest waiting room of `ver` or opens one. `ip` may be empty (no STUN answer): the server
-	/// then uses the address the request comes from.
+	/// A room name as it is sent and shown: white space tidied up.
+	static QString TidyName(const QString& name);
+	/// Up to 20 letters and digits of any language, inside the name also a space and _ . - ! ?
+	static bool ValidName(const QString& tidy_name);
+	/// What the server gets in place of a room's password (capital letters do not matter); empty for none.
+	static std::string PassHash(const std::string& ver, const QString& password);
+
+	/// Takes the oldest open room of `ver` that has no password, or opens one (shown in the list as `name`).
+	/// `ip` may be empty (no STUN answer): the server then uses the address the request comes from.
 	void quick(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
-		bool hidden, const QStringList& avoid, std::function<void(Result<Quick>)> done);
+		const QString& name, const QStringList& avoid, std::function<void(Result<Quick>)> done);
+	/// Always opens a room. `pass`: PassHash() or empty.
+	void create(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
+		const QString& name, const std::string& pass, std::function<void(Result<Quick>)> done);
+	/// Takes the room `id` from the list.
+	void join(const QString& id, const std::string& ver, const std::string& ip, int port, const std::string& lan, const std::string& pass,
+		std::function<void(Result<Quick>)> done);
+	/// The open rooms of `ver`, oldest first.
+	void list(const std::string& ver, std::function<void(Result<List>)> done);
 	/// `hold` > 0: the answer comes when a joiner took the room, the room is gone, or after that many
 	/// seconds. A server that does not know about holding answers at once.
 	void heartbeat(const QString& id, const QString& token, const std::string& ip, int port, const std::string& lan, int hold,

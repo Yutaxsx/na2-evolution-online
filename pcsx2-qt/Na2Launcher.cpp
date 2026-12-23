@@ -41,10 +41,12 @@
 #include <QtWidgets/QFrame>
 #include <QtWidgets/QGridLayout>
 #include <QtWidgets/QHBoxLayout>
+#include <QtWidgets/QInputDialog>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QScrollArea>
 #include <QtWidgets/QVBoxLayout>
 
 #include <algorithm>
@@ -66,11 +68,14 @@ static constexpr int HEARTBEAT_PLAIN_MS = 2000;
 static constexpr int HEARTBEAT_RETRY_MS = 5000; // after several failures in a row
 static constexpr int HEARTBEAT_BOOTING_MS = 20000; // a joiner was found, the game is starting
 static constexpr int HEARTBEAT_PLAYING_MS = 120000; // only so that the match counts as running
-// The numbers of waiting players are asked for while the player is at this window, not for a window that
-// was left open: every request counts against what a free server may answer per day.
-static constexpr int STATS_EVERY_MS = 60000;
-static constexpr int STATS_ACTIVE_FOR_MS = 10 * 60000;
-static constexpr int STATS_AT_LEAST_MS = 20000;
+// The room list is asked for while the player is at this window, not for a window that was left open: every
+// request counts against what a free server may answer per day.
+static constexpr int ROOMS_EVERY_MS = 10000; // while the player is doing something here
+static constexpr int ROOMS_EVERY_LATER_MS = 30000; // after a few minutes without
+static constexpr int ROOMS_LATER_AFTER_MS = 3 * 60000;
+static constexpr int ROOMS_ACTIVE_FOR_MS = 10 * 60000; // then not at all, until the player is back
+static constexpr int ROOMS_AT_LEAST_MS = 3000; // never more often than this
+static constexpr int ROOM_NAME_WIDTH = 190; // pixels a name gets in the list before it is cut
 
 static const char* STYLE = R"(
 #Na2Launcher { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0b1018, stop:0.6 #131c2c, stop:1 #2b1a10); }
@@ -92,6 +97,17 @@ QLineEdit, QComboBox { color: #ffffff; background: rgba(0, 0, 0, 110); border: 1
 	border-radius: 4px; padding: 6px 8px; font-size: 13px; }
 QComboBox QAbstractItemView { color: #ffffff; background: #131c2c; selection-background-color: #b5601a; }
 QCheckBox { color: #e8edf4; font-size: 13px; spacing: 8px; }
+QScrollArea#Rooms { background: rgba(0, 0, 0, 70); border: 1px solid rgba(255, 255, 255, 28); border-radius: 4px; }
+QWidget#RoomsBox { background: transparent; }
+QFrame#Room { background: rgba(255, 255, 255, 16); border: none; border-radius: 4px; }
+QFrame#Room:hover { background: rgba(255, 255, 255, 30); }
+QLabel#RoomName { color: #ffffff; font-size: 13px; font-weight: 700; }
+QLabel#Tag { color: #ffb266; font-size: 11px; border: 1px solid #b5601a; border-radius: 3px; padding: 0px 5px; }
+QPushButton#Small { padding: 3px 14px; font-size: 12px; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
+QScrollBar::handle:vertical { background: rgba(255, 255, 255, 70); border-radius: 3px; min-height: 18px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 )";
 
 bool Na2Launcher::IsEnabled()
@@ -180,6 +196,8 @@ Na2Launcher::Na2Launcher()
 
 	// ---- Online ----
 	QVBoxLayout* online = panel(text("JOGAR ONLINE", "PLAY ONLINE"));
+	// The room list gets whatever height the window has to spare.
+	root->setStretchFactor(online->parentWidget(), 1);
 	const int port = Host::GetBaseIntSettingValue(SECTION, "Port", DEFAULT_PORT);
 	auto number_box = [this](int from, int to, int value) {
 		QComboBox* box = new QComboBox(this);
@@ -188,31 +206,65 @@ Na2Launcher::Na2Launcher()
 		box->setCurrentIndex(std::max(box->findData(std::clamp(value, from, to)), 0));
 		return box;
 	};
-	QHBoxLayout* search_row = new QHBoxLayout();
-	search_row->setSpacing(10);
+	// Left: what this player does. Right: the rooms that are open.
+	QHBoxLayout* columns = new QHBoxLayout();
+	columns->setSpacing(14);
+	QWidget* mine_box = new QWidget(this);
+	mine_box->setFixedWidth(286);
+	QGridLayout* mine = new QGridLayout(mine_box);
+	mine->setContentsMargins(0, 0, 0, 0);
+	mine->setHorizontalSpacing(8);
+	mine->setVerticalSpacing(8);
+	mine->setColumnStretch(1, 1);
 	m_search_button = button(text("BUSCAR PARTIDA", "FIND MATCH"), true);
-	m_search_button->setMinimumWidth(190);
-	search_row->addWidget(m_search_button);
-	m_room_code = new QLineEdit(this);
-	m_room_code->setMaxLength(16);
-	m_room_code->setPlaceholderText(text("Código da sala (opcional)", "Room code (optional)"));
-	m_room_code->setToolTip(text("Para jogar com um amigo: os dois digitam o mesmo código e clicam em Buscar partida.",
-		"To play with a friend: both enter the same code and click Find match."));
-	m_room_code->setText(QString::fromStdString(Host::GetBaseStringSettingValue(SECTION, "RoomCode", "")));
-	m_room_code->setFixedWidth(210);
-	search_row->addWidget(m_room_code);
-	search_row->addStretch(1);
-	search_row->addWidget(new QLabel(text("Atraso", "Delay"), this));
-	m_delay = number_box(0, MAX_DELAY, Host::GetBaseIntSettingValue(SECTION, "Delay", DEFAULT_DELAY));
-	search_row->addWidget(m_delay);
-	search_row->addWidget(new QLabel(text("Rollback", "Rollback"), this));
-	m_rollback = number_box(1, MAX_ROLLBACK, Host::GetBaseIntSettingValue(SECTION, "Rollback", DEFAULT_ROLLBACK));
-	search_row->addWidget(m_rollback);
-	online->addLayout(search_row);
+	m_search_button->setToolTip(text("Entra na sala aberta mais antiga (sem senha). Se não houver nenhuma, cria a sua e espera.",
+		"Enters the oldest open room (without a password). If there is none, opens yours and waits."));
+	mine->addWidget(m_search_button, 0, 0, 1, 3);
+	mine->addWidget(new QLabel(text("Nome", "Name"), this), 1, 0);
+	m_room_name = new QLineEdit(this);
+	m_room_name->setMaxLength(20);
+	m_room_name->setPlaceholderText(text("Seu apelido ou nome da sala", "Your nickname or a room name"));
+	m_room_name->setToolTip(text("É o que os outros jogadores veem na lista de salas. Até 20 letras ou números.",
+		"What the other players see in the room list. Up to 20 letters or digits."));
+	m_room_name->setText(QString::fromStdString(Host::GetBaseStringSettingValue(SECTION, "RoomName", "")));
+	mine->addWidget(m_room_name, 1, 1, 1, 2);
+	mine->addWidget(new QLabel(text("Senha", "Password"), this), 2, 0);
+	m_room_pass = new QLineEdit(this);
+	m_room_pass->setMaxLength(16);
+	m_room_pass->setPlaceholderText(text("opcional", "optional"));
+	m_room_pass->setToolTip(text("Com senha, só entra na sua sala quem souber a senha. Maiúsculas e minúsculas não importam.",
+		"With a password only players who know it can enter your room. Capital letters do not matter."));
+	mine->addWidget(m_room_pass, 2, 1);
+	m_create_button = button(text("Criar sala", "Create room"));
+	m_create_button->setToolTip(text("Abre uma sala com esse nome. Ela aparece na lista de quem tem o mesmo jogo.",
+		"Opens a room with that name. It shows in the list of everybody who has the same game."));
+	mine->addWidget(m_create_button, 2, 2);
+	columns->addWidget(mine_box, 0, Qt::AlignTop);
+
+	QVBoxLayout* rooms = new QVBoxLayout();
+	rooms->setSpacing(4);
+	m_rooms_title = hint(text("SALAS ABERTAS", "OPEN ROOMS"));
+	m_rooms_title->setWordWrap(false);
+	rooms->addWidget(m_rooms_title);
+	m_rooms_area = new QScrollArea(this);
+	m_rooms_area->setObjectName(QStringLiteral("Rooms"));
+	m_rooms_area->setWidgetResizable(true);
+	m_rooms_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	m_rooms_area->setMinimumHeight(96);
+	m_rooms_area->viewport()->setAutoFillBackground(false);
+	QWidget* rooms_box = new QWidget(m_rooms_area);
+	rooms_box->setObjectName(QStringLiteral("RoomsBox"));
+	m_rooms_layout = new QVBoxLayout(rooms_box);
+	m_rooms_layout->setContentsMargins(4, 4, 4, 4);
+	m_rooms_layout->setSpacing(4);
+	m_rooms_area->setWidget(rooms_box);
+	rooms->addWidget(m_rooms_area, 1);
+	columns->addLayout(rooms, 1);
+	online->addLayout(columns, 1);
 	m_search_status = new QLabel(this);
 	m_search_status->setObjectName(QStringLiteral("Status"));
 	m_search_status->setWordWrap(true);
-	m_search_status->setMinimumHeight(38);
+	m_search_status->setMinimumHeight(36);
 	m_search_status->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 	online->addWidget(m_search_status);
 	QFrame* line = new QFrame(this);
@@ -231,11 +283,13 @@ Na2Launcher::Na2Launcher()
 	m_join = button(text("Entrar", "Join"));
 	direct_row->addWidget(m_join);
 	online->addLayout(direct_row);
-	online->addWidget(hint(text("Por IP, quem cria libera a porta UDP %1 no roteador. No mesmo PC: 127.0.0.1. "
-								"Quem cria (ou quem esperava na busca) é o jogador 1 e define atraso e rollback.",
-		"By IP, the host forwards UDP port %1 in the router. On the same PC: 127.0.0.1. "
-		"The host (or whoever waited in the search) is player 1 and sets delay and rollback.")
-							   .arg(port)));
+	const QString direct_tip = text("Sem o servidor de salas: quem cria libera a porta UDP %1 no roteador (ou os dois usam uma VPN) e passa o "
+									"IP para o outro. No mesmo PC: 127.0.0.1.",
+		"Without the room server: the host forwards UDP port %1 in the router (or both use a VPN) and tells the "
+		"other player the IP address. On the same PC: 127.0.0.1.")
+	                               .arg(port);
+	for (QWidget* w : {static_cast<QWidget*>(m_host), static_cast<QWidget*>(m_address), static_cast<QWidget*>(m_join)})
+		w->setToolTip(direct_tip);
 
 	// ---- Offline and settings ----
 	QVBoxLayout* other = panel(text("OPÇÕES", "OPTIONS"));
@@ -256,6 +310,22 @@ Na2Launcher::Na2Launcher()
 	m_ping->setChecked(Host::GetBaseBoolSettingValue(SECTION, "ShowPing", true));
 	options->addWidget(m_ping);
 	options->addStretch(1);
+	const QString room_tip = text("Vale o valor de quem abriu a sala (jogador 1). Atraso 2 serve para a maioria das conexões; se os "
+								  "personagens derem pulos, suba para 3.",
+		"The value of whoever opened the room (player 1) counts. Delay 2 suits most connections; raise it to 3 if "
+		"the characters jump around.");
+	QLabel* delay_label = new QLabel(text("Atraso", "Delay"), this);
+	delay_label->setToolTip(room_tip);
+	options->addWidget(delay_label);
+	m_delay = number_box(0, MAX_DELAY, Host::GetBaseIntSettingValue(SECTION, "Delay", DEFAULT_DELAY));
+	m_delay->setToolTip(room_tip);
+	options->addWidget(m_delay);
+	QLabel* rollback_label = new QLabel(text("Rollback", "Rollback"), this);
+	rollback_label->setToolTip(room_tip);
+	options->addWidget(rollback_label);
+	m_rollback = number_box(1, MAX_ROLLBACK, Host::GetBaseIntSettingValue(SECTION, "Rollback", DEFAULT_ROLLBACK));
+	m_rollback->setToolTip(room_tip);
+	options->addWidget(m_rollback);
 	other->addLayout(options);
 	QHBoxLayout* tools = new QHBoxLayout();
 	tools->setSpacing(10);
@@ -267,7 +337,6 @@ Na2Launcher::Na2Launcher()
 	tools->addWidget(logs);
 	tools->addStretch(1);
 	other->addLayout(tools);
-	root->addStretch(1);
 	root->addWidget(hint(text("Baseado no PCSX2 e no Mawarunco (GPL-3.0). Não inclui BIOS nem jogo.",
 		"Based on PCSX2 and Mawarunco (GPL-3.0). Contains no BIOS and no game.")));
 
@@ -284,17 +353,17 @@ Na2Launcher::Na2Launcher()
 	m_monitor = new QTimer(this);
 	m_monitor->setInterval(500);
 	connect(m_monitor, &QTimer::timeout, this, &Na2Launcher::monitor);
-	m_stats_timer = new QTimer(this);
-	m_stats_timer->setInterval(STATS_EVERY_MS);
-	connect(m_stats_timer, &QTimer::timeout, this, &Na2Launcher::pollStats);
-	m_stats_timer->start();
-	connect(m_search_button, &QPushButton::clicked, this, &Na2Launcher::onSearch);
-	connect(m_room_code, &QLineEdit::returnPressed, this, &Na2Launcher::onSearch);
-	connect(m_room_code, &QLineEdit::editingFinished, this, [this]() {
-		// Another room code: other players count as waiting.
-		m_stats_clock.invalidate();
-		pollStats();
+	m_second = new QTimer(this);
+	m_second->setInterval(1000);
+	connect(m_second, &QTimer::timeout, this, [this]() {
+		updateRoomAges();
+		pollRooms();
 	});
+	m_second->start();
+	connect(m_search_button, &QPushButton::clicked, this, &Na2Launcher::onSearch);
+	connect(m_create_button, &QPushButton::clicked, this, &Na2Launcher::onCreateRoom);
+	connect(m_room_name, &QLineEdit::returnPressed, this, &Na2Launcher::onCreateRoom);
+	connect(m_room_pass, &QLineEdit::returnPressed, this, &Na2Launcher::onCreateRoom);
 	connect(m_host, &QPushButton::clicked, this, &Na2Launcher::onHost);
 	connect(m_join, &QPushButton::clicked, this, &Na2Launcher::onJoin);
 	connect(m_address, &QLineEdit::returnPressed, this, &Na2Launcher::onJoin);
@@ -307,6 +376,7 @@ Na2Launcher::Na2Launcher()
 	connect(g_emu_thread, &EmuThread::onVMStarted, this, &Na2Launcher::applyWindowSize);
 	connect(g_emu_thread, &EmuThread::onVMStarted, this, [this]() { m_boot_clock.start(); });
 	connect(g_emu_thread, &EmuThread::onVMStopped, this, &Na2Launcher::showAgain);
+	rebuildRooms();
 	refresh();
 	if (const int hold = Host::GetBaseIntSettingValue(SECTION, "LobbySelfTest", 0); hold > 0)
 		QTimer::singleShot(1000, this, [this, hold]() { Na2Lobby::StartSelfTest(this, hold); });
@@ -342,11 +412,11 @@ bool Na2Launcher::event(QEvent* event)
 
 void Na2Launcher::noteActivity()
 {
-	const bool was_away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > STATS_ACTIVE_FOR_MS;
+	const bool was_away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > ROOMS_ACTIVE_FOR_MS;
 	m_activity_clock.start();
-	// Back at the window: the numbers shown may be old.
-	if (was_away || !m_stats_clock.isValid() || m_stats_clock.elapsed() > STATS_EVERY_MS)
-		pollStats();
+	// Back at the window: the list shown may be old.
+	if (was_away || !m_rooms_clock.isValid() || m_rooms_clock.elapsed() > ROOMS_EVERY_MS)
+		pollRooms(true);
 }
 
 void Na2Launcher::setBusy(bool busy)
@@ -359,11 +429,26 @@ void Na2Launcher::setBusy(bool busy)
 	m_join->setEnabled(ready && !m_fingerprint.empty());
 	m_offline->setEnabled(ready);
 	// While it searches, the button cancels.
-	m_search_button->setEnabled(!busy && (searching || (ready && !m_fingerprint.empty() && !Na2Lobby::GetUrl().empty())));
-	m_room_code->setEnabled(!busy && !searching);
+	const bool can_search = ready && !m_fingerprint.empty() && !Na2Lobby::GetUrl().empty();
+	m_search_button->setEnabled(!busy && (searching || can_search));
+	m_create_button->setEnabled(can_search && !m_rooms_unsupported);
+	m_room_name->setEnabled(!busy && !searching);
+	m_room_pass->setEnabled(!busy && !searching);
 	m_delay->setEnabled(!busy && !searching);
 	m_rollback->setEnabled(!busy && !searching);
+	for (const RoomRow& row : m_room_rows)
+		row.enter->setEnabled(canEnterRooms());
+	// An empty list says what the player can do now.
+	if (m_rooms.empty() && roomsNote() != m_rooms_note_shown)
+		rebuildRooms();
 	updateSearchText();
+}
+
+bool Na2Launcher::canEnterRooms() const
+{
+	// Another room can be entered while this player's own one is open and nobody has come yet.
+	return !m_busy && !m_bios_file.empty() && !m_game_path.empty() && !m_fingerprint.empty() &&
+	       (m_search == Search::Idle || m_search == Search::Hosting);
 }
 
 void Na2Launcher::refresh()
@@ -422,8 +507,8 @@ void Na2Launcher::startFingerprint()
 	const std::string key = fmt::format("{}|{}|{}", m_game_path, info.size(), info.lastModified().toMSecsSinceEpoch());
 	auto show = [this](const std::string& value) {
 		m_fingerprint = value;
-		// Now the search knows which players fit: is somebody waiting?
-		QTimer::singleShot(0, this, &Na2Launcher::pollStats);
+		// Now it is known which players fit: which rooms are open?
+		QTimer::singleShot(0, this, [this]() { pollRooms(true); });
 		m_code->setText(text("Código da ISO: %1. Os dois jogadores precisam ter o mesmo código.",
 			"ISO code: %1. Both players need the same code.")
 							.arg(QString::fromStdString(value.substr(0, 8)).toUpper()));
@@ -555,12 +640,19 @@ void Na2Launcher::showAgain()
 			{
 				m_search = Search::Hosting;
 				m_counts = {}; // they counted this room as a running match
-				m_notice = text("O outro jogador não conseguiu conectar. Continuando a busca.",
-					"The other player could not connect. Still searching.");
+				m_notice = (m_intent == Intent::Create) ?
+				               text("O outro jogador não conseguiu conectar. Sua sala continua aberta.", "The other player could not connect. Your room stays open.") :
+				               text("O outro jogador não conseguiu conectar. Continuando a busca.", "The other player could not connect. Still searching.");
 				// Not at once: the server must have seen "reopen" before this room's next heartbeat.
 				startHeartbeat(HEARTBEAT_PLAIN_MS);
 				m_tick->start();
 			}
+		}
+		else if (!connected && by_launcher && m_intent == Intent::Join)
+		{
+			// The room the player chose cannot be reached from here.
+			cancelSearch(text("Não deu para conectar com essa sala. A internet de um dos lados pode não aceitar conexão direta.",
+				"Could not connect to that room. One side's internet may not allow direct connections."));
 		}
 		else if (!connected && by_launcher)
 		{
@@ -655,7 +747,7 @@ bool Na2Launcher::boot(const std::string& netplay_spec)
 	Host::SetBaseBoolSettingValue(SECTION, "Fullscreen", m_fullscreen->isChecked());
 	Host::SetBaseBoolSettingValue(SECTION, "ShowPing", m_ping->isChecked());
 	Host::SetBaseStringSettingValue(SECTION, "HostAddress", m_address->text().trimmed().toUtf8().constData());
-	Host::SetBaseStringSettingValue(SECTION, "RoomCode", m_room_code->text().trimmed().toUtf8().constData());
+	Host::SetBaseStringSettingValue(SECTION, "RoomName", Na2Lobby::TidyName(m_room_name->text()).toUtf8().constData());
 
 	Host::SetBaseStringSettingValue("Filenames", "BIOS", m_bios_file.c_str());
 	Host::SetBaseStringSettingValue("Pad1", "Type", "DualShock2");
@@ -745,10 +837,9 @@ bool Na2Launcher::boot(const std::string& netplay_spec)
 
 std::string Na2Launcher::lobbyVersion() const
 {
-	// Only players with the same program, BIOS and disc image can play together; a room code makes a
-	// private group of its own. The server only ever sees this hash.
-	const std::string key = fmt::format("NA2Q1|{}|{}|{}|{}", BuildVersion::GitHash, m_bios_description, m_fingerprint,
-		m_room_code->text().trimmed().toUpper().toStdString());
+	// Only players with the same program, BIOS and disc image can play together, so only they see each
+	// other's rooms. The server only ever sees this hash.
+	const std::string key = fmt::format("NA2Q1|{}|{}|{}|", BuildVersion::GitHash, m_bios_description, m_fingerprint);
 	return QCryptographicHash::hash(QByteArray::fromStdString(key), QCryptographicHash::Sha1).toHex().toStdString();
 }
 
@@ -759,29 +850,81 @@ void Na2Launcher::onSearch()
 		cancelSearch();
 		return;
 	}
-	refresh();
-	if (!m_search_button->isEnabled() || QtHost::IsVMValid())
+	startSearch(Intent::Quick);
+}
+
+void Na2Launcher::onCreateRoom()
+{
+	if (m_search != Search::Idle || !m_create_button->isEnabled())
 		return;
-	static const QRegularExpression valid(QStringLiteral("^[A-Za-z0-9]{3,16}$"));
-	const QString code = m_room_code->text().trimmed();
-	if (!code.isEmpty() && !valid.match(code).hasMatch())
+	if (Na2Lobby::TidyName(m_room_name->text()).isEmpty())
 	{
-		QMessageBox::information(this, windowTitle(), text("O código da sala tem de 3 a 16 letras ou números, sem espaços.", "A room code has 3 to 16 letters or digits, no spaces."));
-		m_room_code->setFocus();
+		QMessageBox::information(this, windowTitle(), text("Digite um nome para a sala, por exemplo o seu apelido.", "Enter a name for the room, your nickname for example."));
+		m_room_name->setFocus();
+		return;
+	}
+	startSearch(Intent::Create);
+}
+
+void Na2Launcher::onEnterRoom(Na2Lobby::Room room)
+{
+	if (m_busy || QtHost::IsVMValid() || (m_search != Search::Idle && m_search != Search::Hosting))
+		return;
+	std::string pass;
+	if (room.locked)
+	{
+		QInputDialog dialog(this);
+		dialog.setWindowTitle(windowTitle());
+		dialog.setInputMode(QInputDialog::TextInput);
+		dialog.setLabelText(text("Senha da sala \"%1\":", "Password of the room \"%1\":").arg(room.name.isEmpty() ? text("Jogador", "Player") : room.name));
+		dialog.setOkButtonText(text("Entrar", "Enter"));
+		dialog.setCancelButtonText(text("Cancelar", "Cancel"));
+		if (dialog.exec() != QDialog::Accepted || dialog.textValue().trimmed().isEmpty())
+			return;
+		const QString typed = dialog.textValue();
+		// While the question was open the search may have gone on.
+		if (m_busy || QtHost::IsVMValid() || (m_search != Search::Idle && m_search != Search::Hosting))
+			return;
+		pass = Na2Lobby::PassHash(lobbyVersion(), typed);
+	}
+	// This player's own open room is given up for the other one.
+	if (m_search != Search::Idle)
+		cancelSearch();
+	m_join_id = room.id;
+	m_pass = pass;
+	startSearch(Intent::Join);
+}
+
+void Na2Launcher::startSearch(Intent intent)
+{
+	refresh();
+	if (!m_search_button->isEnabled() || m_search != Search::Idle || QtHost::IsVMValid())
+		return;
+	// The name of this player's room, also when "Find match" ends up opening one.
+	const QString name = Na2Lobby::TidyName(m_room_name->text());
+	if (intent != Intent::Join && !name.isEmpty() && !Na2Lobby::ValidName(name))
+	{
+		QMessageBox::information(this, windowTitle(),
+			text("O nome pode ter até 20 letras ou números e, no meio, espaço e os sinais _ . - ! ?", "The name can have up to 20 letters or digits and, inside, a space and the signs _ . - ! ?"));
+		m_room_name->setFocus();
 		return;
 	}
 	Host::SetBaseIntSettingValue(SECTION, "Delay", m_delay->currentData().toInt());
 	Host::SetBaseIntSettingValue(SECTION, "Rollback", m_rollback->currentData().toInt());
-	Host::SetBaseStringSettingValue(SECTION, "RoomCode", code.toUtf8().constData());
+	Host::SetBaseStringSettingValue(SECTION, "RoomName", name.toUtf8().constData());
 	Host::CommitBaseSettingChanges();
 
+	m_intent = intent;
+	m_name = name;
 	m_search_ver = lobbyVersion();
-	m_search_hidden = !code.isEmpty();
+	if (intent == Intent::Create)
+		m_pass = Na2Lobby::PassHash(m_search_ver, m_room_pass->text());
+	else if (intent == Intent::Quick)
+		m_pass.clear();
 	m_avoid.clear();
 	m_join_failures = 0;
 	m_lobby_failures = 0;
 	m_notice.clear();
-	m_counts = {};
 	m_search_clock.start();
 	beginSearch();
 }
@@ -821,6 +964,8 @@ void Na2Launcher::cancelSearch(const QString& message)
 	m_search = Search::Idle;
 	m_notice = message;
 	setBusy(m_busy);
+	// What the list shows now: without this player's room, and soon (the server must have seen the closing).
+	QTimer::singleShot(500, this, [this]() { pollRooms(true); });
 }
 
 void Na2Launcher::tick()
@@ -870,39 +1015,52 @@ void Na2Launcher::ask()
 	std::string ip;
 	int port = 0;
 	SplitPublic(Netplay::GetPublicAddress(), m_port, &ip, &port);
-	m_lobby->quick(m_search_ver, ip, port, lanAddress(), m_delay->currentData().toInt(), m_rollback->currentData().toInt(),
-		m_search_hidden, m_avoid, [this, generation = m_generation](Na2Lobby::Result<Na2Lobby::Quick> result) {
-			if (generation != m_generation || m_search != Search::Asking)
-			{
-				// Cancelled meanwhile: do not leave a room behind.
-				if (result.value && result.value->host)
-					m_lobby->close(result.value->id, result.value->token);
-				return;
-			}
-			if (!result.value)
-			{
-				cancelSearch(lobbyMessage(result.code));
-				return;
-			}
-			const Na2Lobby::Quick& q = *result.value;
-			m_room_id = q.id;
-			m_is_host = q.host;
-			if (q.host)
-			{
-				// Nobody was waiting: wait here, the game opens when somebody comes.
-				m_room_token = q.token;
-				m_search = Search::Hosting;
-				// The next numbers come with the first heartbeat, which the server may hold for a while.
-				m_counts = q.counts;
-				startHeartbeat(0);
-				updateSearchText();
-				return;
-			}
-			std::string spec = fmt::format("join={},port={},delay={},rollback={}", q.address, m_port, q.delay, q.rollback);
-			if (!q.lan.empty())
-				spec += ",alt=" + q.lan;
-			bootFound(spec);
-		});
+	auto done = [this, generation = m_generation](Na2Lobby::Result<Na2Lobby::Quick> result) {
+		if (generation != m_generation || m_search != Search::Asking)
+		{
+			// Cancelled meanwhile: do not leave a room behind.
+			if (result.value && result.value->host)
+				m_lobby->close(result.value->id, result.value->token);
+			return;
+		}
+		if (!result.value)
+		{
+			cancelSearch(lobbyMessage(result.code));
+			return;
+		}
+		const Na2Lobby::Quick& q = *result.value;
+		m_room_id = q.id;
+		m_is_host = q.host;
+		if (q.host)
+		{
+			// This player's room is open: wait here, the game opens when somebody comes.
+			m_room_token = q.token;
+			m_search = Search::Hosting;
+			// The next numbers come with the first heartbeat, which the server may hold for a while.
+			m_counts = q.counts;
+			startHeartbeat(0);
+			setBusy(m_busy); // the rooms of the list can be entered again
+			return;
+		}
+		std::string spec = fmt::format("join={},port={},delay={},rollback={}", q.address, m_port, q.delay, q.rollback);
+		if (!q.lan.empty())
+			spec += ",alt=" + q.lan;
+		bootFound(spec);
+	};
+	const int delay = m_delay->currentData().toInt();
+	const int rollback = m_rollback->currentData().toInt();
+	switch (m_intent)
+	{
+		case Intent::Quick:
+			m_lobby->quick(m_search_ver, ip, port, lanAddress(), delay, rollback, m_name, m_avoid, std::move(done));
+			break;
+		case Intent::Create:
+			m_lobby->create(m_search_ver, ip, port, lanAddress(), delay, rollback, m_name, m_pass, std::move(done));
+			break;
+		case Intent::Join:
+			m_lobby->join(m_join_id, m_search_ver, ip, port, lanAddress(), m_pass, std::move(done));
+			break;
+	}
 }
 
 void Na2Launcher::startHeartbeat(int first_ms)
@@ -971,7 +1129,7 @@ void Na2Launcher::sendHeartbeat()
 					stopHeartbeat();
 					m_search = Search::Preparing;
 					m_step_clock.start();
-					updateSearchText();
+					setBusy(m_busy);
 					return;
 				}
 				m_lobby_failures++;
@@ -989,6 +1147,8 @@ void Na2Launcher::sendHeartbeat()
 			}
 			m_lobby_failures = 0;
 			m_counts = result.value->counts;
+			if (result.value->has_rooms && m_search == Search::Hosting)
+				showRooms(result.value->rooms);
 			if (m_search == Search::Hosting && result.value->playing && !result.value->guest.empty())
 			{
 				// Somebody took the room: open the router towards them right away, then the game.
@@ -1010,7 +1170,7 @@ void Na2Launcher::bootFound(const std::string& spec)
 {
 	m_search = Search::Booting;
 	m_notice.clear();
-	updateSearchText();
+	setBusy(m_busy);
 	// "private": the other player's address is not shown on the screen.
 	if (!boot(spec + ",private"))
 		cancelSearch(text("O jogo não abriu.", "The game did not start."));
@@ -1066,6 +1226,15 @@ QString Na2Launcher::lobbyMessage(const QString& code) const
 	if (code == QStringLiteral("net"))
 		return text("Não consegui falar com o servidor de partidas. Confira a internet e tente de novo.",
 			"The match server could not be reached. Check the internet connection and try again.");
+	if (code == QStringLiteral("gone"))
+		return text("Essa sala não está mais aberta.", "That room is not open any more.");
+	if (code == QStringLiteral("pass"))
+		return text("Senha errada.", "Wrong password.");
+	if (code == QStringLiteral("name"))
+		return text("O servidor não aceitou esse nome de sala. Use só letras, números e espaço.", "The server refused that room name. Use only letters, digits and spaces.");
+	if (code == QStringLiteral("bad") && m_intent != Intent::Quick)
+		return text("O servidor de partidas é de uma versão antiga, sem salas. Por enquanto use Buscar partida.",
+			"The match server is of an old version, without rooms. For now use Find match.");
 	return text("O servidor de partidas não aceitou o pedido (%1). Tente de novo mais tarde.", "The match server refused the request (%1). Try again later.").arg(code);
 }
 
@@ -1079,8 +1248,6 @@ void Na2Launcher::updateSearchText()
 		return (n == 1) ? text(pt_one, en_one) : text(pt_many, en_many).arg(n);
 	};
 	QStringList notes;
-	if (m_counts.waiting > 0 && !searching)
-		notes << QStringLiteral("<b>%1</b>").arg(people(m_counts.waiting, "1 pessoa esperando agora.", "%1 pessoas esperando agora.", "1 player is waiting now.", "%1 players are waiting now."));
 	if (m_counts.others > 0)
 		notes << people(m_counts.others, "1 pessoa espera com outra ISO, BIOS ou versão do programa.",
 			"%1 pessoas esperam com outra ISO, BIOS ou versão do programa.", "1 player waits with another ISO, BIOS or program version.",
@@ -1098,17 +1265,20 @@ void Na2Launcher::updateSearchText()
 					"The match server is not set up in this package yet. For now, play by IP.");
 			else if (!notice.isEmpty())
 				main = notice;
+			else if (notes.isEmpty() && m_rooms_unsupported)
+				main = text("Buscar partida acha outra pessoa que esteja buscando agora.", "Find match finds another player who is searching now.");
 			else if (notes.isEmpty())
-				main = text("Acha outra pessoa que esteja buscando agora. Para jogar com um amigo, os dois digitam o mesmo "
-							"código de sala e clicam em Buscar partida.",
-					"Finds another player who is searching now. To play with a friend, both enter the same room code and click Find match.");
+				main = text("Entre numa sala da lista ou crie a sua. Buscar partida entra na sala aberta mais antiga; se não houver "
+							"nenhuma, cria a sua e espera.",
+					"Enter a room from the list or create yours. Find match enters the oldest open room; if there is none, it opens yours and waits.");
 			break;
 		case Search::Preparing:
 		case Search::Asking:
 			main = text("Preparando a conexão ...", "Preparing the connection ...");
 			break;
 		case Search::Hosting:
-			main = text("Procurando adversário ... %1:%2", "Searching for an opponent ... %1:%2")
+			main = ((m_intent == Intent::Create) ? text("Sua sala está aberta. Esperando alguém entrar ... %1:%2", "Your room is open. Waiting for somebody to enter ... %1:%2") :
+												   text("Procurando adversário ... %1:%2", "Searching for an opponent ... %1:%2"))
 			           .arg(m_shown_seconds / 60)
 			           .arg(m_shown_seconds % 60, 2, 10, QLatin1Char('0'));
 			if (m_lobby_failures >= 3)
@@ -1127,31 +1297,196 @@ void Na2Launcher::updateSearchText()
 	if (!main.isEmpty() && !notes.isEmpty())
 		main += QStringLiteral("<br>");
 	m_search_status->setText(main + notes.join(QStringLiteral(" ")));
+	// All its lines must show: the room list above gives way.
+	if (const int width = m_search_status->width(); width > 100)
+		m_search_status->setMinimumHeight(std::max(36, m_search_status->heightForWidth(width)));
 }
 
-void Na2Launcher::pollStats()
+void Na2Launcher::pollRooms(bool now)
 {
-	// Shows whether somebody waits, before the player decides to search. Only while the player is at this
-	// window, and not again right after the last time.
-	const bool away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > STATS_ACTIVE_FOR_MS;
-	if (away && m_search == Search::Idle && (m_counts.waiting > 0 || m_counts.others > 0 || m_counts.playing > 0))
+	m_rooms_due = m_rooms_due || now;
+	// Only while the player is at this window.
+	const bool away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > ROOMS_ACTIVE_FOR_MS;
+	if (away && m_search == Search::Idle && (m_rooms_known || m_counts.others > 0 || m_counts.playing > 0))
 	{
-		// Nobody is looking and nothing is asked any more: rather no numbers than old ones.
+		// Nobody is looking and nothing is asked any more: rather no list than an old one.
+		m_rooms_known = false;
+		m_rooms.clear();
 		m_counts = {};
+		rebuildRooms();
 		updateSearchText();
 	}
 	if (away || m_search != Search::Idle || m_busy || !isVisible() || isMinimized() || m_fingerprint.empty() || m_bios_file.empty() ||
-		Na2Lobby::GetUrl().empty() || (m_stats_clock.isValid() && m_stats_clock.elapsed() < STATS_AT_LEAST_MS))
+		Na2Lobby::GetUrl().empty())
 	{
 		return;
 	}
-	m_stats_clock.start();
-	m_lobby->stats(lobbyVersion(), [this](Na2Lobby::Result<Na2Lobby::Counts> result) {
-		if (m_search != Search::Idle || !result.value)
+	const qint64 every = m_rooms_due ? ROOMS_AT_LEAST_MS : ((m_activity_clock.elapsed() > ROOMS_LATER_AFTER_MS) ? ROOMS_EVERY_LATER_MS : ROOMS_EVERY_MS);
+	if (m_rooms_clock.isValid() && m_rooms_clock.elapsed() < every)
+		return;
+	m_rooms_clock.start();
+	m_rooms_due = false;
+	const std::string ver = lobbyVersion();
+	if (m_rooms_unsupported)
+	{
+		// A server of a version without rooms still tells how many players wait.
+		m_lobby->stats(ver, [this](Na2Lobby::Result<Na2Lobby::Counts> result) {
+			if (m_search != Search::Idle || !result.value)
+				return;
+			m_counts = *result.value;
+			updateSearchText();
+		});
+		return;
+	}
+	m_lobby->list(ver, [this, ver](Na2Lobby::Result<Na2Lobby::List> result) {
+		if (m_search != Search::Idle || ver != lobbyVersion())
 			return;
-		m_counts = *result.value;
+		if (!result.value)
+		{
+			if (result.code == QStringLiteral("bad"))
+			{
+				m_rooms_unsupported = true;
+				m_rooms_clock.invalidate();
+			}
+			else if (!m_rooms_known)
+			{
+				m_rooms_error = lobbyMessage(result.code);
+			}
+			setBusy(m_busy);
+			return;
+		}
+		m_rooms_error.clear();
+		m_counts = result.value->counts;
+		showRooms(result.value->rooms);
 		updateSearchText();
 	});
+}
+
+void Na2Launcher::showRooms(const std::vector<Na2Lobby::Room>& rooms)
+{
+	const bool first = !m_rooms_known;
+	m_rooms_known = true;
+	m_rooms_age_clock.start();
+	// Built anew only when the rooms themselves changed: a list that is rebuilt under the mouse is hard to click.
+	bool same = !first && (rooms.size() == m_room_rows.size());
+	for (size_t i = 0; same && i < rooms.size(); i++)
+	{
+		const Na2Lobby::Room& a = rooms[i];
+		const Na2Lobby::Room& b = m_room_rows[i].room;
+		same = (a.id == b.id && a.name == b.name && a.locked == b.locked && a.delay == b.delay && a.rollback == b.rollback);
+	}
+	m_rooms = rooms;
+	if (!same)
+	{
+		rebuildRooms();
+		return;
+	}
+	for (size_t i = 0; i < rooms.size(); i++)
+		m_room_rows[i].room.age = rooms[i].age;
+	updateRoomAges();
+}
+
+QString Na2Launcher::roomsNote() const
+{
+	if (Na2Lobby::GetUrl().empty())
+		return text("A lista de salas aparece aqui quando o servidor de partidas estiver configurado.", "The room list shows here once the match server is set up.");
+	if (m_rooms_unsupported)
+		return text("O servidor de partidas é de uma versão antiga e não mostra salas. Buscar partida funciona.",
+			"The match server is of an old version and shows no rooms. Find match works.");
+	if (m_bios_file.empty() || m_game_path.empty())
+		return text("Escolha a ISO e a BIOS para ver as salas.", "Choose the ISO and the BIOS to see the rooms.");
+	if (m_fingerprint.empty())
+		return text("Lendo a ISO ...", "Reading the ISO ...");
+	if (m_search == Search::Hosting)
+		return text("Sua sala já aparece para os outros jogadores. Nenhuma outra sala aberta agora.",
+			"Your room already shows for the other players. No other room is open right now.");
+	if (m_search != Search::Idle)
+		return QString();
+	if (!m_rooms_error.isEmpty())
+		return m_rooms_error;
+	if (!m_rooms_known)
+		return text("Procurando salas ...", "Looking for rooms ...");
+	return text("Nenhuma sala aberta agora. Crie a sua: ela aparece para quem tem o mesmo jogo.",
+		"No room is open right now. Create yours: it shows for everybody who has the same game.");
+}
+
+void Na2Launcher::rebuildRooms()
+{
+	m_room_rows.clear();
+	while (QLayoutItem* item = m_rooms_layout->takeAt(0))
+	{
+		if (QWidget* w = item->widget())
+		{
+			w->hide();
+			w->deleteLater();
+		}
+		delete item;
+	}
+	QWidget* box = m_rooms_area->widget();
+	m_rooms_title->setText(m_rooms.empty() ? text("SALAS ABERTAS", "OPEN ROOMS") : text("SALAS ABERTAS (%1)", "OPEN ROOMS (%1)").arg(m_rooms.size()));
+	m_rooms_note_shown = roomsNote();
+	if (m_rooms.empty())
+	{
+		const QString note = m_rooms_note_shown;
+		QLabel* label = new QLabel(note, box);
+		label->setObjectName(QStringLiteral("Hint"));
+		label->setTextFormat(Qt::PlainText);
+		label->setWordWrap(true);
+		label->setAlignment(Qt::AlignCenter);
+		m_rooms_layout->addWidget(label, 1);
+		return;
+	}
+	for (const Na2Lobby::Room& room : m_rooms)
+	{
+		QFrame* frame = new QFrame(box);
+		frame->setObjectName(QStringLiteral("Room"));
+		QHBoxLayout* h = new QHBoxLayout(frame);
+		h->setContentsMargins(10, 3, 4, 3);
+		h->setSpacing(8);
+		// Names come from other players: shown as plain text, and only what fits the rule (Na2Lobby).
+		QLabel* name = new QLabel(frame);
+		name->setObjectName(QStringLiteral("RoomName"));
+		name->setTextFormat(Qt::PlainText);
+		name->ensurePolished();
+		name->setText(name->fontMetrics().elidedText(room.name.isEmpty() ? text("Jogador", "Player") : room.name, Qt::ElideRight, ROOM_NAME_WIDTH));
+		h->addWidget(name);
+		if (room.locked)
+		{
+			QLabel* tag = new QLabel(text("senha", "password"), frame);
+			tag->setObjectName(QStringLiteral("Tag"));
+			h->addWidget(tag);
+		}
+		h->addStretch(1);
+		QLabel* age = new QLabel(frame);
+		age->setObjectName(QStringLiteral("Hint"));
+		h->addWidget(age);
+		QPushButton* enter = new QPushButton(text("Entrar", "Enter"), frame);
+		enter->setObjectName(QStringLiteral("Small"));
+		enter->setCursor(Qt::PointingHandCursor);
+		enter->setEnabled(canEnterRooms());
+		connect(enter, &QPushButton::clicked, this, [this, room]() { onEnterRoom(room); });
+		h->addWidget(enter);
+		frame->setToolTip(text("Atraso %1, rollback %2: valem os de quem abriu a sala.", "Delay %1, rollback %2: those of whoever opened the room count.")
+							  .arg(room.delay)
+							  .arg(room.rollback));
+		m_rooms_layout->addWidget(frame);
+		m_room_rows.push_back({room, age, enter});
+	}
+	m_rooms_layout->addStretch(1);
+	updateRoomAges();
+}
+
+void Na2Launcher::updateRoomAges()
+{
+	if (m_room_rows.empty() || !isVisible())
+		return;
+	const qint64 since = m_rooms_age_clock.isValid() ? m_rooms_age_clock.elapsed() / 1000 : 0;
+	for (const RoomRow& row : m_room_rows)
+	{
+		const qint64 age = row.room.age + since;
+		row.age->setText((age >= 3600) ? text("há %1 h %2 min", "%1 h %2 min").arg(age / 3600).arg((age % 3600) / 60) :
+										 text("há %1:%2", "%1:%2").arg(age / 60).arg(age % 60, 2, 10, QLatin1Char('0')));
+	}
 }
 
 #include "moc_Na2Launcher.cpp"

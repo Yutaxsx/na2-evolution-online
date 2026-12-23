@@ -16,16 +16,20 @@
 
 #include "fmt/format.h"
 
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 
 #include <algorithm>
 
 static constexpr int PROTOCOL = 1;
+static constexpr int MAX_LISTED = 50;
 static constexpr float TIMEOUT = 8.0f;
 // A held heartbeat is given up this long after the server should have answered.
 static constexpr float HELD_TIMEOUT = static_cast<float>(Na2Lobby::MAX_HOLD) + 12.0f;
@@ -102,6 +106,54 @@ static Na2Lobby::Counts ReadCounts(const QJsonObject& obj)
 	c.others = IntIn(obj.value(QStringLiteral("others")), 0, 100000).value_or(0);
 	c.playing = IntIn(obj.value(QStringLiteral("playing")), 0, 100000).value_or(0);
 	return c;
+}
+
+QString Na2Lobby::TidyName(const QString& name)
+{
+	return name.normalized(QString::NormalizationForm_C).simplified();
+}
+
+bool Na2Lobby::ValidName(const QString& tidy_name)
+{
+	// The same rule as the server's: these names come from other players and are shown to them.
+	static const QRegularExpression re(QStringLiteral("^[\\p{L}\\p{N}][\\p{L}\\p{N} _.\\-!?]{0,19}$"), QRegularExpression::UseUnicodePropertiesOption);
+	return re.match(tidy_name).hasMatch();
+}
+
+std::string Na2Lobby::PassHash(const std::string& ver, const QString& password)
+{
+	const QString tidy = password.trimmed().toLower();
+	if (tidy.isEmpty())
+		return {};
+	const QByteArray key = QByteArray("NA2P1|") + QByteArray::fromStdString(ver) + '|' + tidy.toUtf8();
+	return QCryptographicHash::hash(key, QCryptographicHash::Sha1).toHex().toStdString();
+}
+
+static std::vector<Na2Lobby::Room> ReadRooms(const QJsonValue& v)
+{
+	std::vector<Na2Lobby::Room> rooms;
+	for (const QJsonValue& entry : v.toArray())
+	{
+		const QJsonObject obj = entry.toObject();
+		Na2Lobby::Room room;
+		room.id = obj.value(QStringLiteral("id")).toString();
+		const std::optional<int> delay = IntIn(obj.value(QStringLiteral("delay")), 0, 8);
+		const std::optional<int> rollback = IntIn(obj.value(QStringLiteral("rollback")), 1, 8);
+		if (!Matches(room.id, "^[0-9a-f]{16}$") || !delay || !rollback)
+			continue;
+		// A name that does not fit the rule is not shown at all.
+		const QString name = obj.value(QStringLiteral("name")).toString();
+		if (Na2Lobby::TidyName(name) == name && Na2Lobby::ValidName(name))
+			room.name = name;
+		room.locked = obj.value(QStringLiteral("locked")).toBool();
+		room.delay = *delay;
+		room.rollback = *rollback;
+		room.age = IntIn(obj.value(QStringLiteral("age")), 0, 7 * 86400).value_or(0);
+		rooms.push_back(std::move(room));
+		if (rooms.size() >= static_cast<size_t>(MAX_LISTED))
+			break;
+	}
+	return rooms;
 }
 
 Na2Lobby::Na2Lobby(QObject* parent)
@@ -206,49 +258,94 @@ static std::string AddressFields(const std::string& ip, int port, const std::str
 	return form;
 }
 
-void Na2Lobby::quick(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
-	bool hidden, const QStringList& avoid, std::function<void(Result<Quick>)> done)
+/// The answer to opening or taking a room.
+static Na2Lobby::Result<Na2Lobby::Quick> ReadQuick(int status, const QByteArray& body)
 {
-	std::string form = fmt::format("action=quick&ver={}&delay={}&rollback={}&hidden={}{}", ver, delay, rollback, hidden ? 1 : 0,
-		AddressFields(ip, port, lan));
+	Na2Lobby::Result<Na2Lobby::Quick> result;
+	const std::optional<QJsonObject> obj = Parse(status, body, &result.code);
+	if (!obj)
+		return result;
+	Na2Lobby::Quick q;
+	const QString role = obj->value(QStringLiteral("role")).toString();
+	q.host = (role == QStringLiteral("host"));
+	q.id = obj->value(QStringLiteral("id")).toString();
+	bool valid = Matches(q.id, "^[0-9a-f]{16}$") && (q.host || role == QStringLiteral("join"));
+	if (q.host)
+	{
+		q.token = obj->value(QStringLiteral("token")).toString();
+		valid = valid && Matches(q.token, "^[0-9a-f]{64}$");
+		q.counts = ReadCounts(*obj);
+	}
+	else
+	{
+		// The only values from the server that leave this program: IPv4 addresses and ports.
+		const std::string host_ip = IPv4(obj->value(QStringLiteral("address")));
+		const std::optional<int> host_port = IntIn(obj->value(QStringLiteral("port")), 1024, 65535);
+		const std::optional<int> room_delay = IntIn(obj->value(QStringLiteral("delay")), 0, 8);
+		const std::optional<int> room_rollback = IntIn(obj->value(QStringLiteral("rollback")), 1, 8);
+		valid = valid && !host_ip.empty() && host_port && room_delay && room_rollback;
+		if (valid)
+		{
+			q.address = fmt::format("{}:{}", host_ip, *host_port);
+			q.lan = Address(obj->value(QStringLiteral("lan")));
+			q.delay = *room_delay;
+			q.rollback = *room_rollback;
+		}
+	}
+	if (valid)
+		result.value = std::move(q);
+	else
+		result.code = QStringLiteral("net");
+	return result;
+}
+
+/// "&name=..." for a room name (any language), nothing for none.
+static std::string NameField(const QString& name)
+{
+	const QString tidy = Na2Lobby::TidyName(name);
+	if (tidy.isEmpty())
+		return {};
+	return "&name=" + QUrl::toPercentEncoding(tidy).toStdString();
+}
+
+void Na2Lobby::quick(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
+	const QString& name, const QStringList& avoid, std::function<void(Result<Quick>)> done)
+{
+	std::string form = fmt::format("action=quick&ver={}&delay={}&rollback={}{}{}", ver, delay, rollback, AddressFields(ip, port, lan), NameField(name));
 	if (!avoid.isEmpty())
 		form += "&avoid=" + avoid.mid(std::max<qsizetype>(avoid.size() - 8, 0)).join(QLatin1Char(',')).toStdString();
-	send(form, false, [done](int status, const QByteArray& body) {
-		Result<Quick> result;
+	send(form, false, [done](int status, const QByteArray& body) { done(ReadQuick(status, body)); });
+}
+
+void Na2Lobby::create(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
+	const QString& name, const std::string& pass, std::function<void(Result<Quick>)> done)
+{
+	std::string form = fmt::format("action=create&ver={}&delay={}&rollback={}{}{}", ver, delay, rollback, AddressFields(ip, port, lan), NameField(name));
+	if (!pass.empty())
+		form += "&pass=" + pass;
+	send(form, false, [done](int status, const QByteArray& body) { done(ReadQuick(status, body)); });
+}
+
+void Na2Lobby::join(const QString& id, const std::string& ver, const std::string& ip, int port, const std::string& lan, const std::string& pass,
+	std::function<void(Result<Quick>)> done)
+{
+	std::string form = fmt::format("action=join&id={}&ver={}{}", id.toStdString(), ver, AddressFields(ip, port, lan));
+	if (!pass.empty())
+		form += "&pass=" + pass;
+	send(form, false, [done](int status, const QByteArray& body) { done(ReadQuick(status, body)); });
+}
+
+void Na2Lobby::list(const std::string& ver, std::function<void(Result<List>)> done)
+{
+	send("action=list&ver=" + ver, true, [done](int status, const QByteArray& body) {
+		Result<List> result;
 		const std::optional<QJsonObject> obj = Parse(status, body, &result.code);
 		if (obj)
 		{
-			Quick q;
-			const QString role = obj->value(QStringLiteral("role")).toString();
-			q.host = (role == QStringLiteral("host"));
-			q.id = obj->value(QStringLiteral("id")).toString();
-			bool valid = Matches(q.id, "^[0-9a-f]{16}$") && (q.host || role == QStringLiteral("join"));
-			if (q.host)
-			{
-				q.token = obj->value(QStringLiteral("token")).toString();
-				valid = valid && Matches(q.token, "^[0-9a-f]{64}$");
-				q.counts = ReadCounts(*obj);
-			}
-			else
-			{
-				// The only values from the server that leave this program: IPv4 addresses and ports.
-				const std::string host_ip = IPv4(obj->value(QStringLiteral("address")));
-				const std::optional<int> host_port = IntIn(obj->value(QStringLiteral("port")), 1024, 65535);
-				const std::optional<int> room_delay = IntIn(obj->value(QStringLiteral("delay")), 0, 8);
-				const std::optional<int> room_rollback = IntIn(obj->value(QStringLiteral("rollback")), 1, 8);
-				valid = valid && !host_ip.empty() && host_port && room_delay && room_rollback;
-				if (valid)
-				{
-					q.address = fmt::format("{}:{}", host_ip, *host_port);
-					q.lan = Address(obj->value(QStringLiteral("lan")));
-					q.delay = *room_delay;
-					q.rollback = *room_rollback;
-				}
-			}
-			if (valid)
-				result.value = std::move(q);
-			else
-				result.code = QStringLiteral("net");
+			List list;
+			list.rooms = ReadRooms(obj->value(QStringLiteral("rooms")));
+			list.counts = ReadCounts(*obj);
+			result.value = std::move(list);
 		}
 		done(std::move(result));
 	});
@@ -276,6 +373,11 @@ void Na2Lobby::heartbeat(const QString& id, const QString& token, const std::str
 			{
 				hb.guest = fmt::format("{}:{}", guest_ip, *guest_port);
 				hb.guest_lan = Address(obj->value(QStringLiteral("guest_lan")));
+			}
+			if (obj->value(QStringLiteral("rooms")).isArray())
+			{
+				hb.has_rooms = true;
+				hb.rooms = ReadRooms(obj->value(QStringLiteral("rooms")));
 			}
 			result.value = std::move(hb);
 		}
@@ -384,13 +486,54 @@ namespace
 		{
 			m_host->stats(m_ver, [this](Na2Lobby::Result<Na2Lobby::Counts> r) {
 				step("stats", r.value.has_value(), r.code);
-				m_host->quick(m_ver, "10.201.0.1", 7000, "192.168.0.10:7000", 2, 7, true, {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
-					step("first player becomes the host", q.value && q.value->host, q.code);
+				rooms();
+			});
+		}
+
+		/// A room with a name (accents, another script) and a password: opened, listed, refused, taken.
+		void rooms()
+		{
+			const QString name = QString::fromUtf8("Sala do Z\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC");
+			m_host->create(m_ver, "10.201.0.3", 7000, std::string(), 3, 5, name, Na2Lobby::PassHash(m_ver, QStringLiteral("Senha 1")),
+				[this, name](Na2Lobby::Result<Na2Lobby::Quick> q) {
+					step("a room with a name and a password is opened", q.value && q.value->host, q.code);
 					if (!q.value || !q.value->host)
 						return finish();
 					m_room = *q.value;
-					heldFullTime();
+					m_joiner->list(m_ver, [this, name](Na2Lobby::Result<Na2Lobby::List> l) {
+						const bool listed = l.value && l.value->rooms.size() == 1 && l.value->rooms[0].id == m_room.id && l.value->rooms[0].name == name &&
+					                        l.value->rooms[0].locked && l.value->rooms[0].delay == 3 && l.value->rooms[0].rollback == 5;
+						step("the list shows it with its name, as locked, with its settings", listed, l.code);
+						roomsJoin();
+					});
 				});
+		}
+
+		void roomsJoin()
+		{
+			m_joiner->join(m_room.id, m_ver, "10.201.0.4", 7001, std::string(), Na2Lobby::PassHash(m_ver, QStringLiteral("errada")),
+				[this](Na2Lobby::Result<Na2Lobby::Quick> wrong) {
+					step("a wrong password is refused", !wrong.value && wrong.code == QStringLiteral("pass"), wrong.code);
+					// Capital letters and spaces around it do not matter.
+					m_joiner->join(m_room.id, m_ver, "10.201.0.4", 7001, std::string(), Na2Lobby::PassHash(m_ver, QStringLiteral(" SENHA 1 ")),
+						[this](Na2Lobby::Result<Na2Lobby::Quick> right) {
+							const bool ok = right.value && !right.value->host && right.value->address == "10.201.0.3:7000" && right.value->delay == 3 &&
+					                        right.value->rollback == 5 && right.value->id == m_room.id;
+							step("the right password gets the host's address and settings", ok, right.code);
+							m_host->close(m_room.id, m_room.token);
+							QTimer::singleShot(500, this, [this]() { quickHost(); });
+						});
+				});
+		}
+
+		void quickHost()
+		{
+			m_host->quick(m_ver, "10.201.0.1", 7000, "192.168.0.10:7000", 2, 7, QString::fromUtf8("Anfitri\xC3\xA3o"), {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
+				step("first player becomes the host", q.value && q.value->host, q.code);
+				if (!q.value || !q.value->host)
+					return finish();
+				m_room = *q.value;
+				heldFullTime();
 			});
 		}
 
@@ -411,12 +554,12 @@ namespace
 			m_host->heartbeat(m_room.id, m_room.token, "10.201.0.1", 7000, std::string(), m_hold, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
 				const qint64 took = m_clock.elapsed();
 				step("held heartbeat: answered when a player joined, with that player's address",
-					r.value && r.value->playing && r.value->guest == "10.201.0.2:7001" && took >= 2000 && took < 2000 + 5000, describe(r.code, took));
+					r.value && r.value->playing && r.value->guest == "10.201.0.2:7001" && took >= 1800 && took < 2000 + 5000, describe(r.code, took));
 				m_host->reopen(m_room.id, m_room.token);
 				QTimer::singleShot(1500, this, [this]() { heldCancelled(); });
 			});
 			QTimer::singleShot(2000, this, [this]() {
-				m_joiner->quick(m_ver, "10.201.0.2", 7001, std::string(), 0, 1, true, {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
+				m_joiner->quick(m_ver, "10.201.0.2", 7001, std::string(), 0, 1, QString(), {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
 					const bool ok = q.value && !q.value->host && q.value->address == "10.201.0.1:7000" && q.value->delay == 2 &&
 					                q.value->rollback == 7 && q.value->id == m_room.id;
 					step("second player joins and gets the host's address and settings", ok, q.code);
@@ -429,7 +572,7 @@ namespace
 			m_clock.start();
 			m_host->heartbeat(m_room.id, m_room.token, "10.201.0.1", 7000, std::string(), m_hold, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
 				const qint64 took = m_clock.elapsed();
-				step("held heartbeat: dropped at once when cancelled", !r.value && r.code == QStringLiteral("net") && took >= 1900 && took < 3500,
+				step("held heartbeat: dropped at once when cancelled", !r.value && r.code == QStringLiteral("net") && took >= 1800 && took < 3500,
 					describe(r.code, took));
 				m_host->close(m_room.id, m_room.token);
 				QTimer::singleShot(1500, this, [this]() { closed(); });

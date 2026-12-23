@@ -4,20 +4,25 @@ NA2 EVOLUTION ONLINE - VERSÃO DE TESTE
 2. Abra NA2EvolutionOnline.exe.
 3. Escolha a ISO do NA2 Evolution e a sua BIOS do PS2. Na primeira vez ele lê a ISO inteira.
 
-BUSCAR PARTIDA
-- Clique em BUSCAR PARTIDA. Se alguém com o mesmo jogo estiver buscando, os dois se conectam sozinhos.
-  Se não houver ninguém, o programa fica esperando até alguém aparecer.
-- Para jogar com um amigo: os dois digitam o mesmo código de sala e clicam em BUSCAR PARTIDA.
+SALAS
+- A lista SALAS ABERTAS mostra as salas de quem tem o mesmo programa, a mesma BIOS e a mesma ISO
+  (o código da ISO aparece na tela). Clique em Entrar para jogar com quem abriu a sala.
+- Criar sala: digite um nome (seu apelido, por exemplo) e, se quiser, uma senha. A sala aparece na
+  lista dos outros jogadores e você espera alguém entrar.
+- Com senha, só entra quem souber a senha. Para jogar com um amigo: um cria a sala com senha e o
+  outro clica em Entrar e digita a senha.
+- BUSCAR PARTIDA entra na sala aberta mais antiga que não tenha senha. Se não houver nenhuma, abre
+  a sua e espera.
 - Não precisa liberar porta no roteador nem digitar IP.
-- Os dois precisam do mesmo programa, da mesma BIOS e da mesma ISO (o código da ISO aparece na tela).
-- Quem estava esperando é o jogador 1. Cada um joga com o próprio controle 1.
+- Quem abriu a sala é o jogador 1 e define atraso e rollback. Cada um joga com o próprio controle 1.
 - O jogo avisa que não há Memory Card. O jogador 1 escolhe Sim para continuar.
 - Algumas conexões de internet não aceitam ligação direta entre dois jogadores. Se não conectar,
   tente com outra pessoa, ou use o modo por IP com uma VPN como o Radmin.
 
 TESTE SOZINHO, NO MESMO PC
 1. Copie a pasta inteira para outro lugar e abra o programa nas duas pastas.
-2. Clique em BUSCAR PARTIDA nas duas janelas (ou use Criar partida numa e Entrar com 127.0.0.1 na outra).
+2. Numa janela, crie uma sala. Na outra, clique em Entrar na sala que apareceu.
+   (Sem o servidor de salas: Criar partida numa e Entrar com 127.0.0.1 na outra.)
 3. Se o Windows perguntar da rede, clique em Permitir.
 
 POR IP
