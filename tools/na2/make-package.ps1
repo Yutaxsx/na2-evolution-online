@@ -17,6 +17,13 @@ foreach ($dir in 'QtPlugins', 'D3D12', 'resources', 'translations', 'docs') {
 }
 Get-ChildItem $outDir -Recurse -Include *.pdb, *.lib, *.exp, *.ilk | Remove-Item -Force
 
+# Smaller download. The emulator's own windows are hardly seen here (the start window has its own two
+# languages): only the Portuguese, Spanish and English texts stay. FFmpeg is only needed to record videos
+# from inside the emulator, which this package does not offer (the program loads it on demand).
+Get-ChildItem (Join-Path $outDir 'translations') -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.BaseName -notmatch '_(pt|es|en)([-_]|$)' } | Remove-Item -Force
+Get-ChildItem $outDir -File | Where-Object { $_.Name -match '^(avcodec|avformat|avutil|swresample|swscale)-\d+\.dll$' } | Remove-Item -Force
+
 # Qt configuration: plugins next to the program.
 Get-ChildItem $bin -File -Filter *.conf | Copy-Item -Destination $outDir
 

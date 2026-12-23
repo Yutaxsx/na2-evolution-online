@@ -4,17 +4,25 @@ NA2 EVOLUTION ONLINE - VERSÃO DE TESTE
 2. Abra NA2EvolutionOnline.exe.
 3. Escolha a ISO do NA2 Evolution e a sua BIOS do PS2. Na primeira vez ele lê a ISO inteira.
 
+BUSCAR PARTIDA
+- Clique em BUSCAR PARTIDA. Se alguém com o mesmo jogo estiver buscando, os dois se conectam sozinhos.
+  Se não houver ninguém, o programa fica esperando até alguém aparecer.
+- Para jogar com um amigo: os dois digitam o mesmo código de sala e clicam em BUSCAR PARTIDA.
+- Não precisa liberar porta no roteador nem digitar IP.
+- Os dois precisam do mesmo programa, da mesma BIOS e da mesma ISO (o código da ISO aparece na tela).
+- Quem estava esperando é o jogador 1. Cada um joga com o próprio controle 1.
+- O jogo avisa que não há Memory Card. O jogador 1 escolhe Sim para continuar.
+- Algumas conexões de internet não aceitam ligação direta entre dois jogadores. Se não conectar,
+  tente com outra pessoa, ou use o modo por IP com uma VPN como o Radmin.
+
 TESTE SOZINHO, NO MESMO PC
 1. Copie a pasta inteira para outro lugar e abra o programa nas duas pastas.
-2. Na primeira janela, clique em CRIAR PARTIDA.
-3. Na segunda, digite 127.0.0.1 e clique em ENTRAR.
-4. Se o Windows perguntar da rede, clique em Permitir.
-5. O jogo avisa que não há Memory Card. Escolha Sim para continuar.
+2. Clique em BUSCAR PARTIDA nas duas janelas (ou use Criar partida numa e Entrar com 127.0.0.1 na outra).
+3. Se o Windows perguntar da rede, clique em Permitir.
 
-TESTE COM UM AMIGO
-- Os dois precisam ter o mesmo programa, a mesma BIOS e a mesma ISO (o código da ISO aparece na tela).
+POR IP
 - Quem cria libera a porta UDP 7000 no roteador, ou os dois usam uma VPN como o Radmin.
-- Cada um joga com o próprio controle 1.
 
 Teclado: setas, L = bola, K = xis, J = quadrado, I = triângulo, Enter = Start.
-Se der problema, mande o arquivo emulog.txt da pasta logs. Ele contém o IP do outro jogador.
+Se der problema, mande os arquivos emulog.txt e perf-....txt da pasta logs.
+O emulog.txt contém o IP do outro jogador.

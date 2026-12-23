@@ -1154,6 +1154,9 @@
     <ClCompile Include="Rollback\BugReport.cpp">
       <Filter>Tools\Input Recording</Filter>
     </ClCompile>
+    <ClCompile Include="Rollback\ParallelWork.cpp">
+      <Filter>Tools\Input Recording</Filter>
+    </ClCompile>
     <ClCompile Include="Rollback\PerfReport.cpp">
       <Filter>Tools\Input Recording</Filter>
     </ClCompile>
@@ -2137,6 +2140,9 @@
       <Filter>Tools\Input Recording</Filter>
     </ClInclude>
     <ClInclude Include="Rollback\BugReport.h">
+      <Filter>Tools\Input Recording</Filter>
+    </ClInclude>
+    <ClInclude Include="Rollback\ParallelWork.h">
       <Filter>Tools\Input Recording</Filter>
     </ClInclude>
     <ClInclude Include="Rollback\PerfReport.h">

@@ -331,6 +331,10 @@ fn start_p2p(cfg: &GgrsP2PConfig, socket: UdpSocket, peer: Option<SocketAddr>) -
             .with_input_delay(cfg.input_delay as usize)
             .with_max_prediction_window(cfg.max_prediction as usize)
             .with_sparse_saving_mode(cfg.sparse_saving)
+            // NA2: a home connection (Wi-Fi) that stalls for a few seconds should not end the match. GGRS
+            // waits 2 s by default; the game stands still meanwhile and says so after 1.5 s.
+            .with_disconnect_timeout(std::time::Duration::from_millis(6000))
+            .with_disconnect_notify_delay(std::time::Duration::from_millis(1500))
             .with_desync_detection_mode(if cfg.desync_interval > 0 {
                 DesyncDetection::On { interval: cfg.desync_interval }
             } else {
@@ -420,7 +424,10 @@ pub struct GgrsNet {
     remote_payload: Option<Vec<u8>>,
     done: bool,
     last_hello: Option<std::time::Instant>,
-    punch: Option<SocketAddr>,
+    /// Joiner: further addresses of the same host to say hello to (its address inside the home network,
+    /// when both players share one public address).
+    candidates: Vec<SocketAddr>,
+    punch: Vec<SocketAddr>,
     last_punch: Option<std::time::Instant>,
     /// Handshake packets that arrived (from the other player, or anyone using the handshake), and the
     /// source port of the last one: tells a router that blocks everything from one that lets some through.
@@ -438,8 +445,32 @@ fn hs_packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Opens the socket for a session handshake. `remote_addr` is "ip:port" (join) or "any" (host).
-/// Returns null on error.
+/// "ip:port[,ip:port...]", at most four addresses.
+fn parse_addresses(text: &str) -> Result<Vec<SocketAddr>, String> {
+    let mut addrs = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()).take(4) {
+        addrs.push(part.parse::<SocketAddr>().map_err(|e| format!("invalid address '{part}': {e}"))?);
+    }
+    Ok(addrs)
+}
+
+/// The host's PUNCH packets towards the expected joiner, every 100 ms.
+fn send_punches(net: &mut GgrsNet, socket: &UdpSocket) {
+    if net.punch.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if net.last_punch.is_none_or(|t| now.duration_since(t).as_millis() >= 100) {
+        net.last_punch = Some(now);
+        for target in &net.punch {
+            let _ = socket.send_to(&hs_packet(HS_PUNCH, &[]), target);
+        }
+    }
+}
+
+/// Opens the socket for a session handshake. `remote_addr` is "ip:port" (join) or "any" (host). A joiner
+/// may give further addresses of the same host after a comma (its address inside the home network): it
+/// says hello to all of them and talks to the one that answers. Returns null on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn ggrs_net_open(local_port: u16, remote_addr: *const c_char) -> *mut GgrsNet {
     if remote_addr.is_null() {
@@ -448,17 +479,22 @@ pub extern "C" fn ggrs_net_open(local_port: u16, remote_addr: *const c_char) -> 
     }
     // SAFETY: NUL terminated string from the caller.
     let addr_str = unsafe { CStr::from_ptr(remote_addr) }.to_string_lossy();
-    let peer = if addr_str.trim().eq_ignore_ascii_case("any") {
-        None
+    let addrs = if addr_str.trim().eq_ignore_ascii_case("any") {
+        Vec::new()
     } else {
-        match addr_str.trim().parse::<SocketAddr>() {
-            Ok(a) => Some(a),
+        match parse_addresses(&addr_str) {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => {
+                set_error("no remote address");
+                return std::ptr::null_mut();
+            }
             Err(e) => {
-                set_error(format!("invalid remote address '{addr_str}': {e}"));
+                set_error(e);
                 return std::ptr::null_mut();
             }
         }
     };
+    let peer = addrs.first().copied();
     match bind_udp(local_port) {
         Ok(socket) => Box::into_raw(Box::new(GgrsNet {
             socket: Some(socket),
@@ -467,7 +503,8 @@ pub extern "C" fn ggrs_net_open(local_port: u16, remote_addr: *const c_char) -> 
             remote_payload: None,
             done: false,
             last_hello: None,
-            punch: None,
+            candidates: addrs.into_iter().skip(1).collect(),
+            punch: Vec::new(),
             last_punch: None,
             received: 0,
             last_port: 0,
@@ -499,11 +536,16 @@ pub extern "C" fn ggrs_net_poll(
     }
     // SAFETY: the caller provides local_len bytes.
     let local = unsafe { std::slice::from_raw_parts(local, local_len) };
-    let Some(socket) = net.socket.as_ref() else {
+    let Some(socket) = net.socket.take() else {
         set_error("socket already handed to the session");
         return GGRS_ERR_OTHER;
     };
+    let result = net_poll(net, &socket, local, out, out_len);
+    net.socket = Some(socket);
+    result
+}
 
+fn net_poll(net: &mut GgrsNet, socket: &UdpSocket, local: &[u8], out: *mut u8, out_len: usize) -> i32 {
     let mut buf = [0u8; 4096];
     if !net.done {
         loop {
@@ -545,8 +587,10 @@ pub extern "C" fn ggrs_net_poll(
             } else if is_hs {
                 // The host's router may use another public port than the lobby knew (carrier-grade NAT): its
                 // PUNCH or WELCOME comes from the host's IP address but another port. Talk to that port.
+                // Or it answers from one of its other addresses (inside the home network).
                 if let Some(p) = net.peer {
-                    if src != p && src.ip() == p.ip() && (packet[4] == HS_PUNCH || packet[4] == HS_WELCOME) {
+                    let same_host = src.ip() == p.ip() || net.candidates.iter().any(|c| c.ip() == src.ip());
+                    if src != p && same_host && (packet[4] == HS_PUNCH || packet[4] == HS_WELCOME) {
                         net.peer = Some(src);
                         net.last_hello = None;
                     }
@@ -571,19 +615,16 @@ pub extern "C" fn ggrs_net_poll(
             net.last_hello = Some(now);
             if let Some(peer) = net.peer {
                 let _ = socket.send_to(&hs_packet(HS_HELLO, local), peer);
+                for c in net.candidates.iter().filter(|c| **c != peer) {
+                    let _ = socket.send_to(&hs_packet(HS_HELLO, local), c);
+                }
             }
         }
     }
 
     // The host punches towards the expected joiner every 100 ms until the joiner's HELLO arrives.
     if net.is_host && !net.done && net.remote_payload.is_none() {
-        if let Some(target) = net.punch {
-            let now = std::time::Instant::now();
-            if net.last_punch.is_none_or(|t| now.duration_since(t).as_millis() >= 100) {
-                net.last_punch = Some(now);
-                let _ = socket.send_to(&hs_packet(HS_PUNCH, &[]), target);
-            }
-        }
+        send_punches(net, socket);
     }
 
     if !net.done {
@@ -633,18 +674,107 @@ pub extern "C" fn ggrs_net_punch(net: *mut GgrsNet, addr: *const c_char) -> i32 
     }
     // SAFETY: NUL terminated string from the caller.
     let text = unsafe { CStr::from_ptr(addr) }.to_string_lossy();
-    match text.trim().parse::<SocketAddr>() {
+    match parse_addresses(&text) {
         Ok(a) => {
-            if net.punch != Some(a) {
-                net.punch = Some(a);
+            if net.punch != a {
+                net.punch = a;
                 net.last_punch = None;
             }
             0
         }
         Err(e) => {
-            set_error(format!("invalid address '{text}': {e}"));
+            set_error(e);
             GGRS_ERR_OTHER
         }
+    }
+}
+
+/// Keeps a waiting socket alive without running the handshake: for a player who searches a match outside
+/// the game (launcher). Answers of the STUN servers are taken, the STUN requests keep the router's mapping
+/// alive, and a host already punches towards its joiner. Hellos are not answered yet (the joiner repeats
+/// them); ggrs_net_poll takes over once the game runs. Returns 0, or a negative value on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggrs_net_idle(net: *mut GgrsNet) -> i32 {
+    // SAFETY: pointer from ggrs_net_open, not freed yet.
+    let Some(net) = (unsafe { net.as_mut() }) else { return GGRS_ERR_OTHER };
+    let Some(socket) = net.socket.take() else {
+        set_error("socket already handed to the session");
+        return GGRS_ERR_OTHER;
+    };
+    let mut buf = [0u8; 4096];
+    let mut result = 0;
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if !net.stun.handle(src, &buf[..n]) && n >= 5 && buf.starts_with(HS_MAGIC) {
+                    net.received = net.received.saturating_add(1);
+                    net.last_port = src.port();
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == ErrorKind::ConnectionReset => continue,
+            Err(e) => {
+                set_error(format!("network error: {e}"));
+                result = GGRS_ERR_OTHER;
+                break;
+            }
+        }
+    }
+    if net.is_host {
+        send_punches(net, &socket);
+    }
+    net.stun.poll(&socket);
+    net.socket = Some(socket);
+    result
+}
+
+/// Turns a waiting socket (opened with "any") into a joiner's: the search found a host. `addr` as for
+/// ggrs_net_open. The socket, its port and the router's mapping stay the same. Returns 0, or a negative
+/// value on error (also once the handshake has begun).
+#[unsafe(no_mangle)]
+pub extern "C" fn ggrs_net_set_remote(net: *mut GgrsNet, addr: *const c_char) -> i32 {
+    // SAFETY: pointer from ggrs_net_open, not freed yet.
+    let Some(net) = (unsafe { net.as_mut() }) else { return GGRS_ERR_OTHER };
+    if addr.is_null() || net.done || net.remote_payload.is_some() {
+        set_error("the handshake has already begun");
+        return GGRS_ERR_OTHER;
+    }
+    // SAFETY: NUL terminated string from the caller.
+    let text = unsafe { CStr::from_ptr(addr) }.to_string_lossy();
+    match parse_addresses(&text) {
+        Ok(a) if !a.is_empty() => {
+            net.peer = Some(a[0]);
+            net.candidates = a.into_iter().skip(1).collect();
+            net.is_host = false;
+            net.last_hello = None;
+            net.punch.clear();
+            0
+        }
+        Ok(_) => {
+            set_error("no remote address");
+            GGRS_ERR_OTHER
+        }
+        Err(e) => {
+            set_error(e);
+            GGRS_ERR_OTHER
+        }
+    }
+}
+
+/// This computer's IPv4 address in its network (the one that leads to the internet), NUL terminated.
+/// Returns the length, 0 if unknown. Nothing is sent: connecting a UDP socket only asks the system for the
+/// route.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggrs_local_address(buf: *mut c_char, buf_len: usize) -> usize {
+    let local = UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+        s.connect("192.0.2.1:9")?;
+        s.local_addr()
+    });
+    match local {
+        Ok(SocketAddr::V4(a)) if !a.ip().is_unspecified() && !a.ip().is_loopback() => {
+            write_c_string(&a.ip().to_string(), buf, buf_len)
+        }
+        _ => 0,
     }
 }
 
@@ -1242,5 +1372,150 @@ mod punch_tests {
         assert!(ggrs_net_punch(joiner, addr.as_ptr()) < 0);
         ggrs_net_free(host);
         ggrs_net_free(joiner);
+    }
+
+    /// Runs both handshakes until both are done (or three seconds passed).
+    fn finish(host: *mut GgrsNet, joiner: *mut GgrsNet) -> bool {
+        let mut out = [0u8; 64];
+        let (mut host_done, mut joiner_done) = (0, 0);
+        let start = Instant::now();
+        while (host_done == 0 || joiner_done == 0) && start.elapsed() < Duration::from_secs(3) {
+            if host_done == 0 {
+                host_done = ggrs_net_poll(host, b"H".as_ptr(), 1, out.as_mut_ptr(), out.len());
+            }
+            if joiner_done == 0 {
+                joiner_done = ggrs_net_poll(joiner, b"J".as_ptr(), 1, out.as_mut_ptr(), out.len());
+            }
+            assert!(host_done >= 0 && joiner_done >= 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host_done > 0 && joiner_done > 0
+    }
+
+    fn peer_of(net: *mut GgrsNet) -> String {
+        let mut buf = [0 as c_char; 64];
+        ggrs_net_peer_address(net, buf.as_mut_ptr(), buf.len());
+        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn joiner_reaches_the_host_on_its_second_address() {
+        // Both players behind one router: the public address (here: one where nobody answers) does not
+        // work from the inside, the address in the home network does.
+        let host_port = ggrs_pick_udp_port(0);
+        let dead_port = ggrs_pick_udp_port(0);
+        let any = CString::new("any").unwrap();
+        let host = ggrs_net_open(host_port, any.as_ptr());
+        let addrs = CString::new(format!("127.0.0.9:{dead_port},127.0.0.1:{host_port}")).unwrap();
+        let joiner = ggrs_net_open(0, addrs.as_ptr());
+        assert!(!host.is_null() && !joiner.is_null());
+        assert!(finish(host, joiner), "handshake did not finish");
+        assert_eq!(peer_of(joiner), format!("127.0.0.1:{host_port}"));
+        ggrs_net_free(host);
+        ggrs_net_free(joiner);
+    }
+
+    #[test]
+    fn waiting_socket_ignores_hellos_until_the_game_polls() {
+        let host_port = ggrs_pick_udp_port(0);
+        let any = CString::new("any").unwrap();
+        let host = ggrs_net_open(host_port, any.as_ptr());
+        let host_addr = CString::new(format!("127.0.0.1:{host_port}")).unwrap();
+        let joiner = ggrs_net_open(0, host_addr.as_ptr());
+        let mut out = [0u8; 64];
+        // The host still waits in the launcher: the joiner's hellos arrive, nothing is answered.
+        for _ in 0..40 {
+            assert_eq!(ggrs_net_idle(host), 0);
+            assert_eq!(ggrs_net_poll(joiner, b"J".as_ptr(), 1, out.as_mut_ptr(), out.len()), 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ggrs_net_received(host, std::ptr::null_mut()) >= 1);
+        assert!(finish(host, joiner), "handshake did not finish");
+        ggrs_net_free(host);
+        ggrs_net_free(joiner);
+    }
+
+    #[test]
+    fn waiting_socket_becomes_a_joiner_on_the_same_port() {
+        let host_port = ggrs_pick_udp_port(0);
+        let search_port = ggrs_pick_udp_port(0);
+        let any = CString::new("any").unwrap();
+        let host = ggrs_net_open(host_port, any.as_ptr());
+        // A second player searched too, waited, and then learned about the host.
+        let searcher = ggrs_net_open(search_port, any.as_ptr());
+        assert_eq!(ggrs_net_idle(searcher), 0);
+        let host_addr = CString::new(format!("127.0.0.1:{host_port}")).unwrap();
+        assert_eq!(ggrs_net_set_remote(searcher, host_addr.as_ptr()), 0);
+        assert!(ggrs_net_punch(searcher, host_addr.as_ptr()) < 0, "a joiner does not punch");
+        assert!(finish(host, searcher), "handshake did not finish");
+        // The host saw the port the searcher had from the start.
+        assert_eq!(peer_of(host), format!("127.0.0.1:{search_port}"));
+        // Too late to change sides now.
+        assert!(ggrs_net_set_remote(searcher, host_addr.as_ptr()) < 0);
+        ggrs_net_free(host);
+        ggrs_net_free(searcher);
+    }
+
+    #[test]
+    fn waiting_host_punches_towards_both_addresses_of_the_joiner() {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let any = CString::new("any").unwrap();
+        let host = ggrs_net_open(ggrs_pick_udp_port(0), any.as_ptr());
+        let targets = CString::new(format!("{},{}", a.local_addr().unwrap(), b.local_addr().unwrap())).unwrap();
+        assert_eq!(ggrs_net_punch(host, targets.as_ptr()), 0);
+        let mut buf = [0u8; 64];
+        for socket in [&a, &b] {
+            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let start = Instant::now();
+            let mut got = false;
+            while !got && start.elapsed() < Duration::from_secs(2) {
+                assert_eq!(ggrs_net_idle(host), 0);
+                got = matches!(socket.recv_from(&mut buf), Ok((n, _)) if buf[..n] == hs_packet(HS_PUNCH, &[])[..]);
+            }
+            assert!(got, "no punch packets");
+        }
+        // An empty list stops the punching.
+        let none = CString::new("").unwrap();
+        assert_eq!(ggrs_net_punch(host, none.as_ptr()), 0);
+        std::thread::sleep(Duration::from_millis(150));
+        while a.recv_from(&mut buf).is_ok() {}
+        for _ in 0..10 {
+            assert_eq!(ggrs_net_idle(host), 0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(a.recv_from(&mut buf).is_err(), "still punching");
+        ggrs_net_free(host);
+    }
+
+    /// Asks the real STUN servers (needs the internet): `cargo test -- --ignored --nocapture public_stun`.
+    #[test]
+    #[ignore]
+    fn public_stun_servers_answer() {
+        let port = ggrs_pick_udp_port(0);
+        let mut buf = [0 as c_char; 64];
+        let result = ggrs_stun_probe(port, 4000, buf.as_mut_ptr(), buf.len());
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+        assert!(result > 0, "no answer from the STUN servers");
+        let SocketAddr::V4(public) = text.parse::<SocketAddr>().unwrap() else { panic!("not IPv4: {text}") };
+        assert!(!public.ip().is_loopback() && !public.ip().is_private() && !public.ip().is_unspecified());
+        let o = public.ip().octets();
+        println!(
+            "STUN: local port {port} is public port {} at {}.{}.x.x{}",
+            public.port(),
+            o[0],
+            o[1],
+            if result == 2 { " (another port per destination: symmetric NAT)" } else { "" }
+        );
+    }
+
+    #[test]
+    fn local_address_is_not_loopback() {
+        let mut buf = [0 as c_char; 64];
+        let n = ggrs_local_address(buf.as_mut_ptr(), buf.len());
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+        // Without a route to the internet there is none (0); otherwise a plain IPv4 address.
+        assert!(n == 0 || text.parse::<Ipv4Addr>().is_ok_and(|a| !a.is_loopback()), "{text}");
+        println!("local address: {text:?}");
     }
 }

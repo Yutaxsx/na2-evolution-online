@@ -65,6 +65,8 @@ namespace Netplay
 		int desync_test = -1;    // testing: player 2 changes one byte of EE RAM in this frame (desync diagnostics)
 		bool show_ping = false;  // shows the ping to the other player in the game
 		std::string game;        // fingerprint of the whole disc image, compared by the room handshake
+		bool hide_address = false; // NA2 match search: the other player's address is not shown on screen
+		bool portuguese = false; // NA2: messages for the player in Portuguese
 		bool spectate = false;   // watch the host's match (remote = host address)
 	};
 
@@ -224,6 +226,48 @@ namespace Netplay
 } // namespace Netplay
 
 
+namespace Netplay
+{
+	static std::mutex s_punch_mutex;
+	static std::string s_punch_target; // from the launcher (lobby heartbeat), guarded by s_punch_mutex
+	static std::vector<std::string> s_spec_punches; // announced spectators, taken by PublishConfirmed
+	static int s_public_port = 0; // STUN answer for the netplay socket, guarded likewise
+	// NA2 match search (launcher), all guarded by s_punch_mutex: the socket of a player who searches outside
+	// the game, taken over by the session that starts next.
+	static GgrsNet* s_search = nullptr;
+	static int s_search_port = 0;
+	static std::string s_public_address; // "ip:port" as STUN servers see the search or netplay socket
+	static int s_public_symmetric = -1;
+	static std::string s_failure; // why the last session failed
+	static std::atomic<int> s_phase{static_cast<int>(Phase::None)};
+
+	/// Port of "ip:port", 0 if there is none.
+	static int PortOf(std::string_view address)
+	{
+		const size_t colon = address.rfind(':');
+		return (colon == std::string_view::npos) ? 0 : StringUtil::FromChars<int>(address.substr(colon + 1)).value_or(0);
+	}
+
+	/// Message for the player: Portuguese in the NA2 package (set by the launcher), else English.
+	static const char* Text(const char* pt, const char* en)
+	{
+		return s_options.portuguese ? pt : en;
+	}
+
+	/// Takes the STUN answer of a handshake socket (caller holds s_punch_mutex).
+	static void UpdatePublicAddress(GgrsNet* net)
+	{
+		char address[64] = {};
+		s32 symmetric = -1;
+		if (ggrs_net_public_address(net, address, sizeof(address), &symmetric) > 0)
+		{
+			s_public_address = address;
+			s_public_port = PortOf(address);
+		}
+		s_public_symmetric = symmetric;
+	}
+} // namespace Netplay
+
 std::string Netplay::LastGgrsError()
 {
 	char buf[512];
@@ -234,6 +278,7 @@ std::string Netplay::LastGgrsError()
 bool Netplay::SetLaunchOptions(std::string_view spec, Error* error)
 {
 	Options opts;
+	std::string alt; // join: another address of the same host (inside the home network)
 	bool have_remote = false;
 	for (const std::string_view part : StringUtil::SplitString(spec, ',', true))
 	{
@@ -255,6 +300,12 @@ bool Netplay::SetLaunchOptions(std::string_view spec, Error* error)
 			opts.synctest = true;
 		else if (key == "game")
 			opts.game = std::string(value);
+		else if (key == "alt")
+			alt = std::string(value);
+		else if (key == "private")
+			opts.hide_address = true;
+		else if (key == "lang")
+			opts.portuguese = (value == "pt");
 		else if (key == "host")
 		{
 			// Host: player 1, waits on the given port (default 7000) and learns the peer's address from
@@ -422,8 +473,23 @@ bool Netplay::SetLaunchOptions(std::string_view spec, Error* error)
 		return false;
 	}
 
+	if (!alt.empty() && opts.local_player == 1 && !opts.spectate && !opts.synctest)
+		opts.remote += "," + alt;
+
 	s_pending = std::move(opts);
+	{
+		std::unique_lock lock(s_punch_mutex);
+		s_failure.clear();
+	}
+	s_phase.store(static_cast<int>(Phase::Connecting), std::memory_order_release);
 	return true;
+}
+
+void Netplay::CancelLaunchOptions()
+{
+	s_pending.reset();
+	if (GetPhase() == Phase::Connecting)
+		s_phase.store(static_cast<int>(Phase::None), std::memory_order_release);
 }
 
 bool Netplay::IsActive()
@@ -441,20 +507,70 @@ u32 Netplay::SpectatorCount()
 	return s_spec_count.load(std::memory_order_acquire);
 }
 
-namespace Netplay
+int Netplay::OpenSearchSocket(int preferred_port, Error* error)
 {
-	static std::mutex s_punch_mutex;
-	static std::string s_punch_target; // from the launcher (lobby heartbeat), guarded by s_punch_mutex
-	static std::vector<std::string> s_spec_punches; // announced spectators, taken by PublishConfirmed
-	static int s_public_port = 0;                    // STUN answer for the netplay socket, guarded likewise
-
-	/// Port of "ip:port", 0 if there is none.
-	static int PortOf(std::string_view address)
+	std::unique_lock lock(s_punch_mutex);
+	if (s_search)
+		ggrs_net_free(std::exchange(s_search, nullptr));
+	s_punch_target.clear();
+	s_public_address.clear();
+	s_public_port = 0;
+	s_public_symmetric = -1;
+	const u16 want = (preferred_port >= 1024 && preferred_port <= 65535) ? static_cast<u16>(preferred_port) : 0;
+	const u16 port = ggrs_pick_udp_port(want);
+	if (port != 0)
+		s_search = ggrs_net_open(port, "any");
+	if (!s_search)
 	{
-		const size_t colon = address.rfind(':');
-		return (colon == std::string_view::npos) ? 0 : StringUtil::FromChars<int>(address.substr(colon + 1)).value_or(0);
+		Error::SetString(error, (port == 0) ? std::string("no free UDP port") : LastGgrsError());
+		return 0;
 	}
-} // namespace Netplay
+	s_search_port = port;
+	return port;
+}
+
+void Netplay::PollSearchSocket()
+{
+	std::unique_lock lock(s_punch_mutex);
+	if (!s_search)
+		return;
+	// A host that already knows its joiner punches from here, before the game is up.
+	ggrs_net_punch(s_search, s_punch_target.c_str());
+	ggrs_net_idle(s_search);
+	UpdatePublicAddress(s_search);
+}
+
+void Netplay::CloseSearchSocket()
+{
+	std::unique_lock lock(s_punch_mutex);
+	if (s_search)
+		ggrs_net_free(std::exchange(s_search, nullptr));
+}
+
+std::string Netplay::GetPublicAddress(int* symmetric)
+{
+	std::unique_lock lock(s_punch_mutex);
+	if (symmetric)
+		*symmetric = s_public_symmetric;
+	return s_public_address;
+}
+
+std::string Netplay::GetLocalAddress()
+{
+	char buf[64] = {};
+	return (ggrs_local_address(buf, sizeof(buf)) > 0) ? std::string(buf) : std::string();
+}
+
+Netplay::Phase Netplay::GetPhase()
+{
+	return static_cast<Phase>(s_phase.load(std::memory_order_acquire));
+}
+
+std::string Netplay::GetFailure()
+{
+	std::unique_lock lock(s_punch_mutex);
+	return s_failure;
+}
 
 int Netplay::ProbePublicPort(int local_port, bool* symmetric)
 {
@@ -543,6 +659,7 @@ bool Netplay::Start(const Options& opts, Error* error)
 	// empty port 2.
 	if (!Rollback::BeginInputInjection(error, !opts.synctest))
 		return false;
+	u16 adopted_port = 0;
 
 	if (opts.synctest)
 	{
@@ -554,9 +671,25 @@ bool Netplay::Start(const Options& opts, Error* error)
 		// GGRS starts after the room handshake (PollRoomHandshake).
 		{
 			std::unique_lock lock(s_punch_mutex);
-			s_public_port = 0;
+			// NA2 match search: the launcher found the other player with this socket. Same port and same
+			// router mapping as the lobby was told; a joiner's socket now talks to the host.
+			if (s_search && (opts.local_port == 0 || opts.local_port == s_search_port) &&
+				(opts.remote == "any" || ggrs_net_set_remote(s_search, opts.remote.c_str()) == 0))
+			{
+				s_net = std::exchange(s_search, nullptr);
+				adopted_port = static_cast<u16>(s_search_port);
+			}
+			else
+			{
+				if (s_search)
+					ggrs_net_free(std::exchange(s_search, nullptr));
+				s_public_port = 0;
+				s_public_address.clear();
+				s_public_symmetric = -1;
+			}
 		}
-		s_net = ggrs_net_open(opts.local_port, opts.remote.c_str());
+		if (!s_net)
+			s_net = ggrs_net_open(opts.local_port, opts.remote.c_str());
 	}
 
 	if (!s_session && !s_net)
@@ -567,6 +700,8 @@ bool Netplay::Start(const Options& opts, Error* error)
 	}
 
 	s_options = opts;
+	if (adopted_port != 0)
+		s_options.local_port = adopted_port;
 	if (opts.synctest)
 	{
 		// One slot per frame that can be rolled back to, plus the current frame and a margin.
@@ -601,12 +736,10 @@ bool Netplay::Start(const Options& opts, Error* error)
 	}
 	else
 	{
-		Console.WriteLn(fmt::format("Netplay: waiting for the room handshake, local player {} on UDP port {}, remote {}",
-			opts.local_player + 1, opts.local_port, opts.remote));
-		Host::AddIconOSDMessage(OSD_KEY, ICON_FA_NETWORK_WIRED,
-			(opts.remote == "any") ? fmt::format("Netplay: hosting on UDP port {}, waiting for the other player ...", opts.local_port) :
-									 fmt::format("Netplay: connecting to {} ...", opts.remote),
-			Host::OSD_INFO_DURATION);
+		Console.WriteLn(fmt::format("Netplay: waiting for the room handshake, local player {} on UDP port {}, remote {}{}",
+			opts.local_player + 1, s_options.local_port, opts.remote, (adopted_port != 0) ? " (socket of the match search)" : ""));
+		s_wait_shown_seconds = ~0u;
+		ShowWaiting();
 	}
 	return true;
 }
@@ -635,6 +768,8 @@ void Netplay::Stop()
 		if (!s_session)
 		{
 			Rollback::EndInputInjection();
+			if (GetPhase() != Phase::Failed)
+				s_phase.store(static_cast<int>(Phase::None), std::memory_order_release);
 			Console.WriteLn(fmt::format("Netplay: stopped before the session started ({})",
 				(received == 0) ? std::string("nothing arrived from the other player") :
 								  fmt::format("{} packet(s) from the other player arrived, the last from port {}", received, last_port)));
@@ -653,6 +788,8 @@ void Netplay::Stop()
 	ggrs_free(s_session);
 	s_session = nullptr;
 	s_connected.store(false, std::memory_order_release);
+	if (GetPhase() != Phase::Failed)
+		s_phase.store(static_cast<int>(Phase::None), std::memory_order_release);
 	Rollback::g_resimulating = false;
 	Rollback::EndInputInjection();
 	s_ring.clear();
@@ -718,23 +855,30 @@ bool Netplay::ApplyRoomPayload(std::string_view remote, Error* error)
 	}
 	if (version != BuildVersion::GitHash)
 	{
-		Error::SetString(error, fmt::format("the other player uses another program version ({} / yours {}). Both need the "
-											"same version.", version.substr(0, 9), std::string_view(BuildVersion::GitHash).substr(0, 9)));
+		Error::SetString(error, fmt::format(fmt::runtime(Text("o outro jogador usa outra versão do programa ({} / a sua {}). Os dois "
+															  "precisam da mesma versão.",
+												"the other player uses another program version ({} / yours {}). Both need the "
+												"same version.")),
+									version.substr(0, 9), std::string_view(BuildVersion::GitHash).substr(0, 9)));
 		return false;
 	}
 	// Another BIOS version boots into different memory and timing: the games would differ from the start.
 	if (!bios || *bios != BiosChecksum)
 	{
-		Error::SetString(error, fmt::format("the other player uses another BIOS ({:08x} / yours {:08x}). Both need the "
-											"same PS2 BIOS file.", bios.value_or(0), BiosChecksum));
+		Error::SetString(error, fmt::format(fmt::runtime(Text("o outro jogador usa outra BIOS ({:08x} / a sua {:08x}). Os dois precisam "
+															  "do mesmo arquivo de BIOS do PS2.",
+												"the other player uses another BIOS ({:08x} / yours {:08x}). Both need the "
+												"same PS2 BIOS file.")),
+									bios.value_or(0), BiosChecksum));
 		return false;
 	}
 	// Another build of a modded disc image has other code and data: the games would drift apart.
 	if (!s_options.game.empty() && game != s_options.game)
 	{
-		Error::SetString(error, fmt::format("the other player uses another ISO (code {} / yours {}). Both need the same ISO.",
-			game.empty() ? std::string("unknown") : StringUtil::toUpper(std::string_view(game).substr(0, 8)),
-			StringUtil::toUpper(std::string_view(s_options.game).substr(0, 8))));
+		Error::SetString(error, fmt::format(fmt::runtime(Text("o outro jogador usa outra ISO (código {} / o seu {}). Os dois precisam da mesma ISO.",
+												"the other player uses another ISO (code {} / yours {}). Both need the same ISO.")),
+									game.empty() ? std::string("unknown") : StringUtil::toUpper(std::string_view(game).substr(0, 8)),
+									StringUtil::toUpper(std::string_view(s_options.game).substr(0, 8))));
 		return false;
 	}
 	// The host decides the room settings.
@@ -760,9 +904,12 @@ void Netplay::ShowWaiting()
 	{
 		s_wait_shown_seconds = seconds;
 		Host::AddIconOSDMessage(OSD_KEY, ICON_FA_NETWORK_WIRED,
+			s_options.hide_address ?
+				fmt::format(fmt::runtime(Text("Conectando ao outro jogador ... {} s", "Connecting to the other player ... {} s")), seconds) :
 			(s_options.remote == "any") ?
-				fmt::format("Netplay: waiting for player 2 (UDP port {}) ... {} s", s_options.local_port, seconds) :
-				fmt::format("Netplay: connecting to {} ... {} s", s_options.remote, seconds),
+				fmt::format(fmt::runtime(Text("Esperando o jogador 2 (porta UDP {}) ... {} s", "Netplay: waiting for player 2 (UDP port {}) ... {} s")),
+					s_options.local_port, seconds) :
+				fmt::format(fmt::runtime(Text("Conectando a {} ... {} s", "Netplay: connecting to {} ... {} s")), s_options.remote, seconds),
 			2.0f);
 	}
 }
@@ -809,10 +956,9 @@ void Netplay::PollRoomHandshake()
 				(port == static_cast<int>(s_options.local_port)) ? " (the router keeps the port)" :
 																	" (the router changes the port)"));
 		}
-		if (port != 0)
 		{
 			std::unique_lock lock(s_punch_mutex);
-			s_public_port = port;
+			UpdatePublicAddress(s_net);
 		}
 	}
 	if (n < 0)
@@ -898,6 +1044,12 @@ void Netplay::Fail(std::string_view what)
 	Console.Error(fmt::format("Netplay: {}", what));
 	Host::AddIconOSDMessage(OSD_KEY, ICON_FA_TRIANGLE_EXCLAMATION, fmt::format("Netplay: {}", what),
 		Host::OSD_ERROR_DURATION);
+	{
+		std::unique_lock lock(s_punch_mutex);
+		s_failure = std::string(what);
+	}
+	// The launcher reads this (it ends the game and says why); stays until the next session is set up.
+	s_phase.store(static_cast<int>(Phase::Failed), std::memory_order_release);
 	Stop();
 }
 
@@ -1008,17 +1160,23 @@ bool Netplay::AdvanceSession()
 	{
 		s_was_running = true;
 		s_connected.store(true, std::memory_order_release);
+		s_phase.store(static_cast<int>(Phase::Running), std::memory_order_release);
 		if (!s_options.synctest)
 		{
 			char peer[64] = {};
 			ggrs_peer_address(s_session, peer, sizeof(peer));
 			// The host decides delay and rollback (ApplyRoomPayload); tell both players what the room uses,
 			// the joiner may have picked other values in the launcher.
-			const std::string room = fmt::format("delay {}, rollback {}{}", s_options.input_delay,
-				s_options.max_prediction, (s_options.local_player != 0) ? " (set by the host)" : "");
-			Console.WriteLn(fmt::format("Netplay: connected to {}, running, {}", peer, room));
+			const std::string room = fmt::format(fmt::runtime(Text("atraso {}, rollback {}{}", "delay {}, rollback {}{}")), s_options.input_delay,
+				s_options.max_prediction, (s_options.local_player != 0) ? Text(" (definidos por quem criou)", " (set by the host)") : "");
+			Console.WriteLn(fmt::format("Netplay: connected to {}, running, delay {}, rollback {}", peer, s_options.input_delay,
+				s_options.max_prediction));
 			Host::AddIconOSDMessage(OSD_KEY, ICON_FA_NETWORK_WIRED,
-				fmt::format("Netplay: connected to {}.\nRoom: {}.", peer, room), 10.0f);
+				s_options.hide_address ? fmt::format(fmt::runtime(Text("Conectado! Você é o jogador {}.\nPartida: {}.", "Connected! You are player {}.\nRoom: {}.")),
+											 s_options.local_player + 1, room) :
+										 fmt::format(fmt::runtime(Text("Conectado a {}. Você é o jogador {}.\nPartida: {}.", "Netplay: connected to {}. You are player {}.\nRoom: {}.")),
+											 peer, s_options.local_player + 1, room),
+				10.0f);
 		}
 	}
 
@@ -1507,10 +1665,12 @@ void Netplay::HandleEvents()
 				break;
 			case GGRS_EVENT_NETWORK_INTERRUPTED:
 				Host::AddIconOSDMessage(OSD_KEY, ICON_FA_TRIANGLE_EXCLAMATION,
-					fmt::format("Netplay: connection interrupted, disconnecting in {} ms", e.a), Host::OSD_WARNING_DURATION);
+					fmt::format(fmt::runtime(Text("A conexão parou. Esperando voltar (até {} s) ...", "Netplay: connection interrupted, disconnecting in {} s")),
+						(e.a + 500) / 1000),
+					Host::OSD_WARNING_DURATION);
 				break;
 			case GGRS_EVENT_NETWORK_RESUMED:
-				Host::AddIconOSDMessage(OSD_KEY, ICON_FA_NETWORK_WIRED, "Netplay: connection resumed.",
+				Host::AddIconOSDMessage(OSD_KEY, ICON_FA_NETWORK_WIRED, Text("A conexão voltou.", "Netplay: connection resumed."),
 					Host::OSD_INFO_DURATION);
 				break;
 			case GGRS_EVENT_WAIT_RECOMMENDATION:
@@ -1531,9 +1691,13 @@ void Netplay::HandleEvents()
 					// With the boot shortcut that means a different BIOS, disc image or settings.
 					const bool from_start = (e.a <= static_cast<s64>(s_options.desync_interval));
 					const std::string text =
-						from_start ? std::string("Netplay: the game differs between the players from the start. Both "
-												 "need the same BIOS version, game image and settings.") :
-									 fmt::format("Netplay: desync detected at frame {}", e.a);
+						from_start ? std::string(Text("O jogo está diferente entre os dois jogadores desde o começo. Os dois precisam "
+													  "da mesma BIOS, da mesma ISO e das mesmas configurações.",
+										 "Netplay: the game differs between the players from the start. Both "
+										 "need the same BIOS version, game image and settings.")) :
+									 fmt::format(fmt::runtime(Text("Os dois jogos ficaram diferentes (dessincronizou no quadro {}). Feche e comece outra partida.",
+													 "Netplay: desync detected at frame {}")),
+										 e.a);
 					Console.Error(fmt::format("Netplay: FIRST DESYNC at frame {}{}", e.a, from_start ? " (from the start)" : ""));
 					// Stays on screen for the rest of the session.
 					Host::AddIconOSDMessage(OSD_KEY, ICON_FA_TRIANGLE_EXCLAMATION, text, 24.0f * 3600.0f);
@@ -1544,7 +1708,7 @@ void Netplay::HandleEvents()
 				}
 				break;
 			case GGRS_EVENT_DISCONNECTED:
-				Fail("the remote peer disconnected");
+				Fail(Text("o outro jogador saiu ou a conexão caiu", "the remote peer disconnected"));
 				return;
 			default:
 				break;

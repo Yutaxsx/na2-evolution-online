@@ -1,0 +1,8 @@
+// Only for the command line (wrangler) and for local tests. With the dashboard, paste worker.js and bind
+// a D1 database with the variable name DB (see LEIA-ME.txt).
+{
+	"name": "na2-lobby",
+	"main": "worker.js",
+	"compatibility_date": "2026-06-01",
+	"d1_databases": [{ "binding": "DB", "database_name": "na2-lobby", "database_id": "00000000-0000-0000-0000-000000000000" }]
+}

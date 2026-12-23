@@ -75,16 +75,26 @@ GgrsSession* ggrs_synctest_start(uint32_t num_players, uint32_t check_distance, 
 void ggrs_free(GgrsSession* s);
 
 /* Session handshake before GGRS starts: exchanges one payload (at most 512 bytes) with the peer on the
- * socket the session will use. remote_addr: "ip:port" (join) or "any" (host, learns the joiner's address).
+ * socket the session will use. remote_addr: "ip:port" (join; further addresses of the same host may follow
+ * after commas, it talks to the one that answers) or "any" (host, learns the joiner's address).
  * ggrs_net_poll returns 0 while waiting, the peer's payload length when done (copied to out), < 0 on error.
  * ggrs_p2p_start_net then starts the session on that socket (cfg->local_port and remote_addr are ignored). */
 typedef struct GgrsNet GgrsNet;
 GgrsNet* ggrs_net_open(uint16_t local_port, const char* remote_addr);
 int32_t ggrs_net_poll(GgrsNet* net, const uint8_t* local, size_t local_len, uint8_t* out, size_t out_len);
 size_t ggrs_net_peer_address(GgrsNet* net, char* buf, size_t buf_len);
-/* Host only: where the joiner will come from ("ip:port", from the lobby). The host sends small packets there
+/* Host only: where the joiner will come from ("ip:port[,ip:port...]", from the lobby; "" forgets it). The host sends small packets there
  * while it waits, so the joiner gets through the host's router without a port forwarding. 0 or < 0 on error. */
 int32_t ggrs_net_punch(GgrsNet* net, const char* addr);
+/* Keeps a waiting socket alive without running the handshake (a player who searches a match outside the
+ * game): STUN answers, the router's mapping, a host's punching. Hellos are not answered until ggrs_net_poll
+ * runs. Returns 0 or < 0. */
+int32_t ggrs_net_idle(GgrsNet* net);
+/* Turns a waiting socket (opened with "any") into a joiner's, same socket and port: the search found a host.
+ * addr: "ip:port[,ip:port...]" as for ggrs_net_open. Returns 0 or < 0. */
+int32_t ggrs_net_set_remote(GgrsNet* net, const char* addr);
+/* This computer's IPv4 address in its network; returns its length, 0 if unknown. Sends nothing. */
+size_t ggrs_local_address(char* buf, size_t buf_len);
 /* Public address of the handshake's socket as STUN servers see it ("ip:port"); returns its length, 0 while
  * unknown. symmetric (may be NULL): 1 if the router picks a port per destination, 0 if not, -1 unknown. */
 size_t ggrs_net_public_address(GgrsNet* net, char* buf, size_t buf_len, int32_t* symmetric);

@@ -46,6 +46,8 @@ target_sources(pcsx2-qt PRIVATE
 	ChallengeEditor.h
 	Na2Launcher.cpp
 	Na2Launcher.h
+	Na2Lobby.cpp
+	Na2Lobby.h
 	RollbackLauncher.cpp
 	RollbackLauncher.h
 	QtKeyCodes.cpp

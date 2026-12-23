@@ -25,6 +25,7 @@
 #include "SIO/Sio2.h"
 #include "SPU2/spu2.h"
 #include "SaveState.h"
+#include "Rollback/ParallelWork.h"
 #include "StateWrapper.h"
 #include "USB/USB.h"
 #include "VMManager.h"
@@ -42,7 +43,9 @@
 #include "IconsFontAwesome.h"
 #include "fmt/format.h"
 
+#include <algorithm>
 #include <csetjmp>
+#include <vector>
 #include <span>
 #include <png.h>
 
@@ -327,7 +330,9 @@ void memSavingState::FreezeMem(void* data, int size)
 	if (static_cast<u32>(new_size) > m_memory.size())
 		m_memory.resize(static_cast<u32>(new_size));
 
-	std::memcpy(&m_memory[m_idx], data, size);
+	// Rollback fork (NA2): the 32 MB of EE memory are most of a snapshot's time, and a snapshot is taken
+	// every frame. Large blocks are copied in pieces on two threads.
+	Rollback::CopyParallel(&m_memory[m_idx], data, static_cast<size_t>(size));
 	m_idx += size;
 }
 
@@ -614,9 +619,23 @@ public:
 		// code (Fate/unlimited codes) filled the 64 MB code buffer every few minutes, and the recompiler
 		// reset cost a 85-160 ms frame. (Found by a tester porting the rollback core to KOF XI.)
 		u8* const dst = GetDataPtr();
+		// NA2: which pages changed is found on two threads (reading only); the pages themselves are then
+		// handled here, in order, as before.
+		static constexpr u32 PAGES_PER_PIECE = 256;
+		static std::vector<u8> s_changed;
+		const u32 pages = GetDataSize() / RESTORE_PAGE_SIZE;
+		s_changed.resize(pages);
+		Rollback::RunParallel((pages + PAGES_PER_PIECE - 1) / PAGES_PER_PIECE, [dst, &src, pages](size_t piece) {
+			const u32 end = std::min<u32>(static_cast<u32>(piece + 1) * PAGES_PER_PIECE, pages);
+			for (u32 page = static_cast<u32>(piece) * PAGES_PER_PIECE; page < end; page++)
+			{
+				const u32 off = page * RESTORE_PAGE_SIZE;
+				s_changed[page] = (std::memcmp(dst + off, src.data() + off, RESTORE_PAGE_SIZE) != 0);
+			}
+		});
 		for (u32 off = 0; off < GetDataSize(); off += RESTORE_PAGE_SIZE)
 		{
-			if (std::memcmp(dst + off, src.data() + off, RESTORE_PAGE_SIZE) == 0)
+			if (!s_changed[off / RESTORE_PAGE_SIZE])
 				continue;
 			// [EmuCore/Rollback] RestoreKeepCheckedCode = false: the old way. RestoreClearEECode = false
 			// (diagnostics): keep all EE code.

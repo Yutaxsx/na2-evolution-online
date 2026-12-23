@@ -14,6 +14,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The meeting point of the match search (tools/na2/lobby), on the real Workers runtime, locally.
+  lobby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/na2/lobby
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/na2/lobby
+      - name: Start the server locally
+        env:
+          CI: "true"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          npm install --no-audit --no-fund wrangler
+          npx wrangler dev --var ALLOW_PRIVATE:1 --ip 127.0.0.1 --port 8787 --show-interactive-dev-session=false > wrangler.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8787/ && break; sleep 1; done
+      - name: Test
+        run: node test.mjs || { cat wrangler.log; exit 1; }
+
   build:
     runs-on: windows-2025-vs2026
     timeout-minutes: 180
@@ -61,6 +83,18 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'clang cannot compile with this Visual Studio' }
             "CL=$flag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           }
+
+      # The UDP handshake, the hole punching and the match search socket, on Windows.
+      - name: Test the netplay library
+        shell: pwsh
+        run: cargo test --manifest-path 3rdparty/ggrs-capi/Cargo.toml
+
+      # The public STUN servers the match search asks for its address. Only a report: a build machine
+      # without UDP to the internet is not an error of the program.
+      - name: Ask the real STUN servers
+        shell: pwsh
+        continue-on-error: true
+        run: cargo test --manifest-path 3rdparty/ggrs-capi/Cargo.toml -- --ignored --nocapture public_stun
 
       - uses: microsoft/setup-msbuild@v3
 

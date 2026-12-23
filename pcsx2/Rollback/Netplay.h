@@ -29,6 +29,9 @@ namespace Netplay
 	///   "synctest[,distance=2][,delay=0]"  (local determinism test, no network)
 	bool SetLaunchOptions(std::string_view spec, Error* error);
 
+	/// Forgets a session that was set up but never started (the game did not boot). Only while no VM runs.
+	void CancelLaunchOptions();
+
 	/// True while a session runs or is about to start.
 	bool IsActive();
 
@@ -38,7 +41,8 @@ namespace Netplay
 	u32 SpectatorCount();
 	/// Host waiting in a lobby room: the address ("ip:port") the joiner will come from, told by the lobby. The
 	/// game sends small packets there so the joiner gets through the host's router (no port forwarding).
-	/// Any thread; an empty address clears it.
+	/// Any thread; an empty address clears it. Several addresses of the same joiner may follow each other
+	/// after commas (its public one and the one inside the home network).
 	void SetPunchTarget(std::string address);
 	/// UDP port for joining through the lobby: `preferred` (the netplay port) if it is free, else any free
 	/// port; 0 if none.
@@ -51,6 +55,34 @@ namespace Netplay
 	/// The public port of the game's netplay socket as STUN servers see it (0 while unknown), for the host's
 	/// lobby heartbeat. Any thread.
 	int GetPublicPort();
+	/// NA2 match search (launcher): a player who looks for a match outside the game. Opens the UDP socket the
+	/// match will use (`preferred_port` if it is free, else any free port) and keeps it. PollSearchSocket
+	/// (about every 50 ms, any thread) asks the STUN servers for its public address, keeps the router's mapping
+	/// alive, and punches towards the joiner once SetPunchTarget names it. The session that starts next takes
+	/// the socket over (host: as it is; join: towards the host), so neither the port nor the router's mapping
+	/// change between the search and the match. Returns the local port, 0 on error.
+	int OpenSearchSocket(int preferred_port, Error* error);
+	void PollSearchSocket();
+	void CloseSearchSocket();
+	/// Public address ("ip:port") of the search socket, or of the game's netplay socket, as STUN servers see
+	/// it; empty while unknown. `symmetric` (may be null): 1 if the router picks a port per destination (hole
+	/// punching then cannot reach this side), 0 if not, -1 unknown. Any thread.
+	std::string GetPublicAddress(int* symmetric = nullptr);
+	/// This computer's IPv4 address in its own network, empty if unknown.
+	std::string GetLocalAddress();
+
+	/// How the session of the last SetLaunchOptions is doing (any thread). Failed stays until the next
+	/// SetLaunchOptions, with the reason in GetFailure.
+	enum class Phase
+	{
+		None,
+		Connecting,
+		Running,
+		Failed,
+	};
+	Phase GetPhase();
+	std::string GetFailure();
+
 	/// Host in a running match: a spectator the lobby announced ("ip:port"); the game opens the way through
 	/// the host's router for it (30 s). Any thread.
 	void AddSpectatorPunch(std::string address);

@@ -43,6 +43,7 @@
     <ClCompile Include="AsyncDialogs.cpp" />
     <ClCompile Include="QtHost.cpp" />
     <ClCompile Include="Na2Launcher.cpp" />
+    <ClCompile Include="Na2Lobby.cpp" />
     <ClCompile Include="RollbackLauncher.cpp" />
     <ClCompile Include="ChallengeEditor.cpp" />
     <ClCompile Include="LobbyClient.cpp" />
@@ -406,6 +407,7 @@
     </QtMoc>
     <QtMoc Include="QtHost.h" />
     <QtMoc Include="Na2Launcher.h" />
+    <QtMoc Include="Na2Lobby.h" />
     <QtMoc Include="RollbackLauncher.h" />
     <QtMoc Include="ChallengeEditor.h" />
     <QtMoc Include="LobbyClient.h" />

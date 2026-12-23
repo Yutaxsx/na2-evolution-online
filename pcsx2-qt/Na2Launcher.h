@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include "Na2Lobby.h"
+
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
 #include <QtWidgets/QWidget>
 
 #include <atomic>
@@ -15,12 +19,15 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QTimer;
 
-// Start window of NA2 Evolution Online ([UI] RollbackLauncher = true, [Launcher] Game = NA2): host or join a
-// match by IP address, or play offline. The game boots normally from the player's own disc image and BIOS; in
-// a match both controllers are shared from the first frame, menus included.
+// Start window of NA2 Evolution Online ([UI] RollbackLauncher = true, [Launcher] Game = NA2): find a match,
+// host or join one by IP address, or play offline. The game boots normally from the player's own disc image
+// and BIOS; in a match both controllers are shared from the first frame, menus included.
 //
-// Nothing here talks to a server: no room list, no update check.
+// "Find match" asks a meeting point (Na2Lobby, [Launcher] LobbyUrl) for another player who searches with
+// the same program, BIOS and disc image. Without that setting this window talks to no server at all; there
+// is no update check either.
 class Na2Launcher final : public QWidget
 {
 	Q_OBJECT
@@ -34,12 +41,26 @@ public:
 
 protected:
 	void closeEvent(QCloseEvent* event) override;
+	void showEvent(QShowEvent* event) override;
 
 private:
+	/// Where a match search stands.
+	enum class Search
+	{
+		Idle,
+		Preparing, // waiting for the public address of the socket (STUN)
+		Asking, // asking the meeting point
+		Hosting, // nobody was waiting: this player waits, in this window
+		Booting, // found somebody: the game starts and connects
+		Playing,
+	};
+
 	void onHost();
 	void onJoin();
+	void onSearch();
 	void onBrowseBios();
 	void onBrowseGame();
+	/// The game has ended (or never started): decides what happens next and shows this window.
 	void showAgain();
 	void applyWindowSize();
 	/// Finds the BIOS and the disc image and updates the status lines and buttons.
@@ -50,23 +71,74 @@ private:
 	void setBusy(bool busy);
 	QString text(const char* pt, const char* en) const;
 
+	/// What only players who can play together share (program, BIOS, disc image, room code), as a hash.
+	std::string lobbyVersion() const;
+	std::string lanAddress() const;
+	void beginSearch();
+	void cancelSearch(const QString& message = QString());
+	void tick();
+	void ask();
+	void sendHeartbeat();
+	void bootFound(const std::string& spec);
+	/// Watches a running online session: connected, failed, or the found player never came through.
+	void monitor();
+	void endSession();
+	QString lobbyMessage(const QString& code) const;
+	void updateSearchText();
+	void pollStats();
+
 	bool m_portuguese = false;
 	bool m_busy = false;
 	QLabel* m_bios_status = nullptr;
 	QLabel* m_game_status = nullptr;
 	QLabel* m_code = nullptr;
+	QLabel* m_search_status = nullptr;
 	QComboBox* m_delay = nullptr;
 	QComboBox* m_rollback = nullptr;
 	QComboBox* m_scale = nullptr;
 	QCheckBox* m_fullscreen = nullptr;
 	QCheckBox* m_ping = nullptr;
 	QLineEdit* m_address = nullptr;
+	QLineEdit* m_room_code = nullptr;
+	QPushButton* m_search_button = nullptr;
 	QPushButton* m_host = nullptr;
 	QPushButton* m_join = nullptr;
 	QPushButton* m_offline = nullptr;
 
-	std::string m_bios_file;   // file name in the BIOS folder
-	std::string m_game_path;   // full path of the disc image
+	std::string m_bios_file; // file name in the BIOS folder
+	std::string m_bios_description; // e.g. "USA v01.60(07/02/2002) Console"
+	std::string m_game_path; // full path of the disc image
 	std::string m_fingerprint; // 16 hex digits, empty while unknown
 	std::shared_ptr<std::atomic_bool> m_cancel_fingerprint;
+
+	// Match search.
+	Na2Lobby* m_lobby = nullptr;
+	QTimer* m_tick = nullptr; // 50 ms while the search socket is open
+	QTimer* m_heartbeat = nullptr; // host: keeps the room, learns about the joiner
+	QTimer* m_monitor = nullptr; // while an online game runs
+	QTimer* m_stats_timer = nullptr; // who waits, while this window is idle
+	Search m_search = Search::Idle;
+	int m_generation = 0; // answers of an earlier search are ignored
+	int m_port = 0; // local UDP port of the search socket
+	bool m_symmetric = false;
+	std::string m_search_ver;
+	bool m_search_hidden = false;
+	bool m_is_host = false;
+	QString m_room_id;
+	QString m_room_token;
+	QStringList m_avoid; // hosts this player could not reach
+	int m_join_failures = 0;
+	int m_lobby_failures = 0;
+	Na2Lobby::Counts m_counts;
+	QString m_notice; // what happened last, shown in the status line
+	QElapsedTimer m_search_clock;
+	QElapsedTimer m_step_clock;
+	QElapsedTimer m_boot_clock;
+	qint64 m_shown_seconds = 0;
+
+	// The running game.
+	bool m_session_online = false;
+	bool m_was_connected = false;
+	bool m_ended_by_launcher = false;
+	QString m_end_reason;
 };

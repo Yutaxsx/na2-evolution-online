@@ -10,6 +10,7 @@
 #include "Config.h"
 #include "GS/Renderers/Common/GSDevice.h"
 #include "Host.h"
+#include "SaveState.h"
 
 #include "common/Console.h"
 #include "common/FileSystem.h"
@@ -73,6 +74,9 @@ namespace PerfReport
 	static double s_worst_work = 0.0;
 	static double s_mem_peak = 0.0;
 	static u64 s_prev_rollbacks = 0;
+	// Where the time of a snapshot goes (EE memory, GS, SPU2 ...), over the whole session.
+	static std::array<double, SaveState_NumTimedParts> s_save_parts = {};
+	static u64 s_total_saves = 0;
 	static bool s_netplay_seen = false;
 	static bool s_desync_seen = false;
 
@@ -172,6 +176,8 @@ void PerfReport::Open()
 	s_mem_peak = 0.0;
 	s_prev_rollbacks = 0;
 	s_netplay_seen = s_desync_seen = false;
+	s_save_parts = {};
+	s_total_saves = 0;
 }
 
 void PerfReport::Write(const std::string& line)
@@ -237,6 +243,9 @@ void PerfReport::OnSnapshot(bool load, double ms)
 		s_cur.saves++;
 		s_cur.save_sum += ms;
 		s_cur.save_max = std::max(s_cur.save_max, ms);
+		s_total_saves++;
+		for (size_t i = 0; i < SaveState_NumTimedParts; i++)
+			s_save_parts[i] += g_SaveStateDownloadTimings[i];
 	}
 }
 
@@ -338,6 +347,21 @@ void PerfReport::OnShutdown()
 		summary += fmt::format("Frame work trend: {:.2f} ms early, {:.2f} ms late\n", first, last);
 		if (last > first * 1.2 && last - first > 1.5)
 			warnings.push_back(fmt::format("Frames get slower over time ({:.1f} -> {:.1f} ms). Please report this.", first, last));
+	}
+	if (s_total_saves > 0)
+	{
+		// The parts that take at least 0.05 ms on average, largest first.
+		std::vector<std::pair<double, size_t>> parts;
+		for (size_t i = 0; i < SaveState_NumTimedParts; i++)
+			parts.emplace_back(s_save_parts[i] / static_cast<double>(s_total_saves), i);
+		std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		summary += fmt::format("Snapshots: {}, average ms by part:", s_total_saves);
+		for (const auto& [avg, i] : parts)
+		{
+			if (avg >= 0.05)
+				summary += fmt::format(" {} {:.2f},", SaveState_GetTimedPartName(i), avg);
+		}
+		summary.back() = '\n';
 	}
 	if (s_netplay_seen && s_desync_seen)
 		warnings.push_back("A desync was detected. Please send this report and logs\\emulog.txt.");
