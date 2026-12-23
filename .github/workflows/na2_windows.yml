@@ -22,27 +22,51 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Configure MSBuild Clang version
+      # The newest clang on the machine: Visual Studio's own copy or the one in the PATH. The C++ library of
+      # Visual Studio refuses a clang that is too old, so this is tried on a small file before anything else.
+      - name: Choose and test clang
         shell: pwsh
         run: |
-          [string[]] $clang_cl = &clang-cl.exe --version
-          $version = [Regex]::Match($clang_cl[0], "(\d+\.\d+\.\d+)")
-          $path = $clang_cl[3].TrimStart("InstalledDir: ").TrimEnd("\bin")
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -property installationPath
+          $found = @("$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe", (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source) |
+            Where-Object { $_ -and (Test-Path $_) } | ForEach-Object {
+              $v = [Regex]::Match((& $_ --version)[0], '(\d+\.\d+\.\d+)').Value
+              Write-Host "clang $v  $_"
+              [pscustomobject]@{ Version = [version]$v; Dir = (Split-Path (Split-Path $_)) }
+            }
+          $clang = $found | Sort-Object Version -Descending | Select-Object -First 1
           @"
           <Project>
             <PropertyGroup>
-              <LLVMInstallDir>$path</LLVMInstallDir>
-              <LLVMToolsVersion>$version</LLVMToolsVersion>
+              <LLVMInstallDir>$($clang.Dir)</LLVMInstallDir>
+              <LLVMToolsVersion>$($clang.Version)</LLVMToolsVersion>
             </PropertyGroup>
           </Project>
           "@ | Tee-Object -FilePath Directory.build.props
           cargo --version
 
+          $dir = Join-Path $env:RUNNER_TEMP 'clangtest'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Set-Content "$dir\t.cpp" "#include <vector>`n#include <string>`n#include <optional>`nint main() { std::vector<std::string> v; return (int)v.size(); }"
+          $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          $test = "call `"$vcvars`" >nul && `"$($clang.Dir)\bin\clang-cl.exe`" /std:c++20 /EHsc /c `"$dir\t.cpp`" /Fo`"$dir\t.obj`""
+          Set-Content "$dir\t.cmd" $test -Encoding ascii
+          cmd /c "$dir\t.cmd"
+          if ($LASTEXITCODE -ne 0) {
+            $flag = '/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
+            Write-Host "Too old for this Visual Studio, trying again with $flag"
+            $env:CL = $flag
+            cmd /c "$dir\t.cmd"
+            if ($LASTEXITCODE -ne 0) { throw 'clang cannot compile with this Visual Studio' }
+            "CL=$flag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - uses: microsoft/setup-msbuild@v3
 
-      - name: Cache dependencies
+      - name: Restore dependencies
         id: cache-deps
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: deps
           key: na2 windows-2025-vs2026 x64 deps ${{ hashFiles('.github/workflows/scripts/windows/build-dependencies.bat', '.github/workflows/scripts/common/*.patch') }}
@@ -53,6 +77,14 @@ jobs:
           DEBUG: 0
           BUILD_FFMPEG: 1
         run: .github/workflows/scripts/windows/build-dependencies.bat
+
+      # Right away, so an error further down does not cost an hour of building again.
+      - name: Save dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: ${{ steps.cache-deps.outputs.cache-primary-key }}
 
       - name: Build
         shell: cmd
