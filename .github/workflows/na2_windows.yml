@@ -1,0 +1,70 @@
+name: Windows (NA2 Evolution Online)
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: na2-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 180
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure MSBuild Clang version
+        shell: pwsh
+        run: |
+          [string[]] $clang_cl = &clang-cl.exe --version
+          $version = [Regex]::Match($clang_cl[0], "(\d+\.\d+\.\d+)")
+          $path = $clang_cl[3].TrimStart("InstalledDir: ").TrimEnd("\bin")
+          @"
+          <Project>
+            <PropertyGroup>
+              <LLVMInstallDir>$path</LLVMInstallDir>
+              <LLVMToolsVersion>$version</LLVMToolsVersion>
+            </PropertyGroup>
+          </Project>
+          "@ | Tee-Object -FilePath Directory.build.props
+          cargo --version
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Cache dependencies
+        id: cache-deps
+        uses: actions/cache@v6
+        with:
+          path: deps
+          key: na2 windows-2025-vs2026 x64 deps ${{ hashFiles('.github/workflows/scripts/windows/build-dependencies.bat', '.github/workflows/scripts/common/*.patch') }}
+
+      - name: Build dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        env:
+          DEBUG: 0
+          BUILD_FFMPEG: 1
+        run: .github/workflows/scripts/windows/build-dependencies.bat
+
+      - name: Build
+        shell: cmd
+        run: msbuild "PCSX2_qt.sln" /m /v:m /p:Configuration="Release Clang" /p:Platform="x64"
+
+      - name: Package
+        shell: pwsh
+        run: ./tools/na2/make-package.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NA2EvolutionOnline
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error

@@ -1,0 +1,20 @@
+NA2 EVOLUTION ONLINE - VERSÃO DE TESTE
+
+1. Extraia a pasta inteira. Não rode de dentro do zip.
+2. Abra NA2EvolutionOnline.exe.
+3. Escolha a ISO do NA2 Evolution e a sua BIOS do PS2. Na primeira vez ele lê a ISO inteira.
+
+TESTE SOZINHO, NO MESMO PC
+1. Copie a pasta inteira para outro lugar e abra o programa nas duas pastas.
+2. Na primeira janela, clique em CRIAR PARTIDA.
+3. Na segunda, digite 127.0.0.1 e clique em ENTRAR.
+4. Se o Windows perguntar da rede, clique em Permitir.
+5. O jogo avisa que não há Memory Card. Escolha Sim para continuar.
+
+TESTE COM UM AMIGO
+- Os dois precisam ter o mesmo programa, a mesma BIOS e a mesma ISO (o código da ISO aparece na tela).
+- Quem cria libera a porta UDP 7000 no roteador, ou os dois usam uma VPN como o Radmin.
+- Cada um joga com o próprio controle 1.
+
+Teclado: setas, L = bola, K = xis, J = quadrado, I = triângulo, Enter = Start.
+Se der problema, mande o arquivo emulog.txt da pasta logs. Ele contém o IP do outro jogador.
