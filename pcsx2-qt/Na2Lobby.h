@@ -11,14 +11,20 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 class HTTPDownloader;
+class ProgressCallback;
 class QTimer;
 
 // Client for the meeting point of "Buscar partida" (tools/na2/lobby/worker.js). The server only brings two
 // players together; the match is a direct UDP connection between them. HTTPS only (plain HTTP for a test
 // server on this PC), certificates are checked. Everything the server sends is treated as untrusted: each
 // field is checked against a fixed format before it is used.
+//
+// A waiting host does not ask over and over: its heartbeat is held by the server until a joiner comes or the
+// hold time is over (long polling). That is what keeps the number of requests, which a free server limits
+// per day, low.
 //
 // There is no built-in server address: without [Launcher] LobbyUrl nothing is ever contacted.
 class Na2Lobby final : public QObject
@@ -43,6 +49,7 @@ public:
 		std::string lan; // join: the host's address inside the home network (same public address), or empty
 		int delay = 0;
 		int rollback = 0;
+		Counts counts; // host only (zeros from a server that does not tell)
 	};
 
 	struct Heartbeat
@@ -62,6 +69,9 @@ public:
 		QString code;
 	};
 
+	/// Longest time the server holds a heartbeat (seconds).
+	static constexpr int MAX_HOLD = 25;
+
 	explicit Na2Lobby(QObject* parent = nullptr);
 	~Na2Lobby() override;
 
@@ -72,8 +82,12 @@ public:
 	/// then uses the address the request comes from.
 	void quick(const std::string& ver, const std::string& ip, int port, const std::string& lan, int delay, int rollback,
 		bool hidden, const QStringList& avoid, std::function<void(Result<Quick>)> done);
-	void heartbeat(const QString& id, const QString& token, const std::string& ip, int port, const std::string& lan,
+	/// `hold` > 0: the answer comes when a joiner took the room, the room is gone, or after that many
+	/// seconds. A server that does not know about holding answers at once.
+	void heartbeat(const QString& id, const QString& token, const std::string& ip, int port, const std::string& lan, int hold,
 		std::function<void(Result<Heartbeat>)> done);
+	/// Drops the heartbeats that are being held; their answer is "net".
+	void cancelHeld();
 	void stats(const std::string& ver, std::function<void(Result<Counts>)> done);
 	/// The joiner never connected: wait for the next player.
 	void reopen(const QString& id, const QString& token);
@@ -82,10 +96,17 @@ public:
 	/// Finishes outstanding requests (at most a few seconds), e.g. to close a room when the program exits.
 	void flush();
 
+	/// For the automatic build ([Launcher] LobbySelfTest = hold seconds): runs every kind of request against a
+	/// test server (LobbyUrl, started with ALLOW_PRIVATE=1), among them a heartbeat that is held its full time,
+	/// one that ends when a player joins and one that is cancelled. Result in <logs>/lobbytest.txt.
+	static void StartSelfTest(QObject* parent, int hold);
+
 private:
 	using Reply = std::function<void(int status, const QByteArray& body)>;
-	void send(const std::string& form, bool get, Reply reply);
+	void send(const std::string& form, bool get, Reply reply, bool held = false);
 
 	std::unique_ptr<HTTPDownloader> m_http;
+	std::unique_ptr<HTTPDownloader> m_http_held; // its own connections and a time limit above the hold time
+	std::vector<std::weak_ptr<ProgressCallback>> m_held;
 	QTimer* m_poll = nullptr;
 };

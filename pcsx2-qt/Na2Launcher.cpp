@@ -12,6 +12,7 @@
 #include "pcsx2/ps2/BiosTools.h"
 
 #include "BuildVersion.h"
+#include "common/Console.h"
 #include "common/Error.h"
 #include "common/FileSystem.h"
 #include "common/Path.h"
@@ -59,6 +60,17 @@ static constexpr int MAX_ROLLBACK = 8;
 static constexpr int CONNECT_TIMEOUT_MS = 25000;
 // How many found hosts in a row may be unreachable before the search gives up.
 static constexpr int MAX_JOIN_FAILURES = 3;
+// Heartbeats of a host. While it waits the server holds each one (Na2Lobby::MAX_HOLD); a server that does
+// not is asked this often instead:
+static constexpr int HEARTBEAT_PLAIN_MS = 2000;
+static constexpr int HEARTBEAT_RETRY_MS = 5000; // after several failures in a row
+static constexpr int HEARTBEAT_BOOTING_MS = 20000; // a joiner was found, the game is starting
+static constexpr int HEARTBEAT_PLAYING_MS = 120000; // only so that the match counts as running
+// The numbers of waiting players are asked for while the player is at this window, not for a window that
+// was left open: every request counts against what a free server may answer per day.
+static constexpr int STATS_EVERY_MS = 60000;
+static constexpr int STATS_ACTIVE_FOR_MS = 10 * 60000;
+static constexpr int STATS_AT_LEAST_MS = 20000;
 
 static const char* STYLE = R"(
 #Na2Launcher { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0b1018, stop:0.6 #131c2c, stop:1 #2b1a10); }
@@ -266,17 +278,23 @@ Na2Launcher::Na2Launcher()
 	m_tick->setInterval(50);
 	connect(m_tick, &QTimer::timeout, this, &Na2Launcher::tick);
 	m_heartbeat = new QTimer(this);
+	m_heartbeat->setSingleShot(true);
 	connect(m_heartbeat, &QTimer::timeout, this, &Na2Launcher::sendHeartbeat);
+	m_hold = std::clamp(Host::GetBaseIntSettingValue(SECTION, "LobbyHoldSeconds", Na2Lobby::MAX_HOLD), 0, Na2Lobby::MAX_HOLD);
 	m_monitor = new QTimer(this);
 	m_monitor->setInterval(500);
 	connect(m_monitor, &QTimer::timeout, this, &Na2Launcher::monitor);
 	m_stats_timer = new QTimer(this);
-	m_stats_timer->setInterval(60000);
+	m_stats_timer->setInterval(STATS_EVERY_MS);
 	connect(m_stats_timer, &QTimer::timeout, this, &Na2Launcher::pollStats);
 	m_stats_timer->start();
 	connect(m_search_button, &QPushButton::clicked, this, &Na2Launcher::onSearch);
 	connect(m_room_code, &QLineEdit::returnPressed, this, &Na2Launcher::onSearch);
-	connect(m_room_code, &QLineEdit::editingFinished, this, &Na2Launcher::pollStats);
+	connect(m_room_code, &QLineEdit::editingFinished, this, [this]() {
+		// Another room code: other players count as waiting.
+		m_stats_clock.invalidate();
+		pollStats();
+	});
 	connect(m_host, &QPushButton::clicked, this, &Na2Launcher::onHost);
 	connect(m_join, &QPushButton::clicked, this, &Na2Launcher::onJoin);
 	connect(m_address, &QLineEdit::returnPressed, this, &Na2Launcher::onJoin);
@@ -290,6 +308,8 @@ Na2Launcher::Na2Launcher()
 	connect(g_emu_thread, &EmuThread::onVMStarted, this, [this]() { m_boot_clock.start(); });
 	connect(g_emu_thread, &EmuThread::onVMStopped, this, &Na2Launcher::showAgain);
 	refresh();
+	if (const int hold = Host::GetBaseIntSettingValue(SECTION, "LobbySelfTest", 0); hold > 0)
+		QTimer::singleShot(1000, this, [this, hold]() { Na2Lobby::StartSelfTest(this, hold); });
 }
 
 Na2Launcher::~Na2Launcher()
@@ -310,7 +330,23 @@ void Na2Launcher::closeEvent(QCloseEvent* event)
 void Na2Launcher::showEvent(QShowEvent* event)
 {
 	QWidget::showEvent(event);
-	QTimer::singleShot(0, this, &Na2Launcher::pollStats);
+	QTimer::singleShot(0, this, &Na2Launcher::noteActivity);
+}
+
+bool Na2Launcher::event(QEvent* event)
+{
+	if (event->type() == QEvent::WindowActivate || event->type() == QEvent::Enter)
+		noteActivity();
+	return QWidget::event(event);
+}
+
+void Na2Launcher::noteActivity()
+{
+	const bool was_away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > STATS_ACTIVE_FOR_MS;
+	m_activity_clock.start();
+	// Back at the window: the numbers shown may be old.
+	if (was_away || !m_stats_clock.isValid() || m_stats_clock.elapsed() > STATS_EVERY_MS)
+		pollStats();
 }
 
 void Na2Launcher::setBusy(bool busy)
@@ -518,9 +554,11 @@ void Na2Launcher::showAgain()
 			else
 			{
 				m_search = Search::Hosting;
+				m_counts = {}; // they counted this room as a running match
 				m_notice = text("O outro jogador não conseguiu conectar. Continuando a busca.",
 					"The other player could not connect. Still searching.");
-				m_heartbeat->start(2000);
+				// Not at once: the server must have seen "reopen" before this room's next heartbeat.
+				startHeartbeat(HEARTBEAT_PLAIN_MS);
 				m_tick->start();
 			}
 		}
@@ -771,7 +809,8 @@ void Na2Launcher::cancelSearch(const QString& message)
 {
 	m_generation++;
 	m_tick->stop();
-	m_heartbeat->stop();
+	stopHeartbeat();
+	m_lobby->cancelHeld();
 	if (!m_room_id.isEmpty() && m_is_host)
 		m_lobby->close(m_room_id, m_room_token);
 	m_room_id.clear();
@@ -853,7 +892,9 @@ void Na2Launcher::ask()
 				// Nobody was waiting: wait here, the game opens when somebody comes.
 				m_room_token = q.token;
 				m_search = Search::Hosting;
-				m_heartbeat->start(2000);
+				// The next numbers come with the first heartbeat, which the server may hold for a while.
+				m_counts = q.counts;
+				startHeartbeat(0);
 				updateSearchText();
 				return;
 			}
@@ -864,52 +905,105 @@ void Na2Launcher::ask()
 		});
 }
 
+void Na2Launcher::startHeartbeat(int first_ms)
+{
+	m_heartbeat_chain++;
+	m_heartbeat->start(first_ms);
+}
+
+void Na2Launcher::stopHeartbeat()
+{
+	m_heartbeat_chain++;
+	m_heartbeat->stop();
+}
+
+void Na2Launcher::scheduleHeartbeat(qint64 took, bool failed)
+{
+	if (m_room_id.isEmpty() || !m_is_host)
+		return;
+	switch (m_search)
+	{
+		case Search::Hosting:
+			// A held heartbeat comes back after its hold time: the next one goes out at once. An answer that
+			// came early (a server that does not hold, an error) must not turn this into a tight loop.
+			if (failed)
+				m_heartbeat->start((m_lobby_failures >= 3) ? HEARTBEAT_RETRY_MS : HEARTBEAT_PLAIN_MS);
+			else
+				m_heartbeat->start(static_cast<int>(std::clamp<qint64>(HEARTBEAT_PLAIN_MS - took, 0, HEARTBEAT_PLAIN_MS)));
+			break;
+		case Search::Booting:
+			m_heartbeat->start(HEARTBEAT_BOOTING_MS);
+			break;
+		case Search::Playing:
+			m_heartbeat->start(HEARTBEAT_PLAYING_MS);
+			break;
+		default:
+			break;
+	}
+}
+
 void Na2Launcher::sendHeartbeat()
 {
 	if (m_room_id.isEmpty() || !m_is_host)
 	{
-		m_heartbeat->stop();
+		stopHeartbeat();
 		return;
 	}
 	std::string ip;
 	int port = 0;
 	SplitPublic(Netplay::GetPublicAddress(), m_port, &ip, &port);
-	m_lobby->heartbeat(m_room_id, m_room_token, ip, port, lanAddress(), [this, id = m_room_id](Na2Lobby::Result<Na2Lobby::Heartbeat> result) {
-		if (id != m_room_id)
-			return; // answer for a room that is already closed
-		if (!result.value)
-		{
-			if (result.code == QStringLiteral("gone") && m_search == Search::Hosting)
+	// Only a waiting host is held: then the answer is the news that somebody came.
+	const int hold = (m_search == Search::Hosting) ? m_hold : 0;
+	QElapsedTimer clock;
+	clock.start();
+	m_lobby->heartbeat(m_room_id, m_room_token, ip, port, lanAddress(), hold,
+		[this, id = m_room_id, chain = m_heartbeat_chain, hold, clock](Na2Lobby::Result<Na2Lobby::Heartbeat> result) {
+			if (id != m_room_id || chain != m_heartbeat_chain)
+				return; // answer for a room that is already closed, or of heartbeats that were started anew
+			const qint64 took = clock.elapsed();
+			if (!result.value)
 			{
-				// The room timed out (the PC slept, the connection was away): ask again with the same socket.
-				m_room_id.clear();
-				m_room_token.clear();
-				m_heartbeat->stop();
-				m_search = Search::Preparing;
-				m_step_clock.start();
-			}
-			else
-			{
+				if (result.code == QStringLiteral("gone") && m_search == Search::Hosting)
+				{
+					// The room timed out (the PC slept, the connection was away): ask again with the same socket.
+					m_room_id.clear();
+					m_room_token.clear();
+					stopHeartbeat();
+					m_search = Search::Preparing;
+					m_step_clock.start();
+					updateSearchText();
+					return;
+				}
 				m_lobby_failures++;
+				// A held request that was cut on its way, before its time was over (a proxy, an antivirus, a
+				// network that drops long connections): hold for a shorter time from now on, down to plain asking.
+				if (hold > 0 && result.code == QStringLiteral("net") && took > 4000 && took < hold * 1000 - 500 && m_hold >= hold)
+				{
+					m_hold = (hold > 6) ? hold / 2 : 0;
+					Console.Warning("Lobby: a heartbeat held for %d s failed after %.1f s; holding for %d s from now on.", hold,
+						static_cast<double>(took) / 1000.0, m_hold);
+				}
+				scheduleHeartbeat(took, true);
+				updateSearchText();
+				return;
 			}
+			m_lobby_failures = 0;
+			m_counts = result.value->counts;
+			if (m_search == Search::Hosting && result.value->playing && !result.value->guest.empty())
+			{
+				// Somebody took the room: open the router towards them right away, then the game.
+				std::string target = result.value->guest;
+				if (!result.value->guest_lan.empty())
+					target += "," + result.value->guest_lan;
+				Netplay::SetPunchTarget(target);
+				bootFound(fmt::format("host={},delay={},rollback={}", m_port, m_delay->currentData().toInt(),
+					m_rollback->currentData().toInt()));
+				scheduleHeartbeat(took, false);
+				return;
+			}
+			scheduleHeartbeat(took, false);
 			updateSearchText();
-			return;
-		}
-		m_lobby_failures = 0;
-		m_counts = result.value->counts;
-		if (m_search == Search::Hosting && result.value->playing && !result.value->guest.empty())
-		{
-			// Somebody took the room: open the router towards them right away, then the game.
-			std::string target = result.value->guest;
-			if (!result.value->guest_lan.empty())
-				target += "," + result.value->guest_lan;
-			Netplay::SetPunchTarget(target);
-			bootFound(fmt::format("host={},delay={},rollback={}", m_port, m_delay->currentData().toInt(),
-				m_rollback->currentData().toInt()));
-			return;
-		}
-		updateSearchText();
-	});
+		});
 }
 
 void Na2Launcher::bootFound(const std::string& spec)
@@ -937,9 +1031,6 @@ void Na2Launcher::monitor()
 			if (m_search == Search::Booting)
 			{
 				m_search = Search::Playing;
-				// Rarely from now on, only so that the match counts as running.
-				if (m_is_host)
-					m_heartbeat->setInterval(20000);
 			}
 		}
 	}
@@ -1040,12 +1131,21 @@ void Na2Launcher::updateSearchText()
 
 void Na2Launcher::pollStats()
 {
-	// Shows whether somebody waits, before the player decides to search. Only while this window is in use.
-	if (m_search != Search::Idle || m_busy || !isVisible() || isMinimized() || m_fingerprint.empty() || m_bios_file.empty() ||
-		Na2Lobby::GetUrl().empty())
+	// Shows whether somebody waits, before the player decides to search. Only while the player is at this
+	// window, and not again right after the last time.
+	const bool away = !m_activity_clock.isValid() || m_activity_clock.elapsed() > STATS_ACTIVE_FOR_MS;
+	if (away && m_search == Search::Idle && (m_counts.waiting > 0 || m_counts.others > 0 || m_counts.playing > 0))
+	{
+		// Nobody is looking and nothing is asked any more: rather no numbers than old ones.
+		m_counts = {};
+		updateSearchText();
+	}
+	if (away || m_search != Search::Idle || m_busy || !isVisible() || isMinimized() || m_fingerprint.empty() || m_bios_file.empty() ||
+		Na2Lobby::GetUrl().empty() || (m_stats_clock.isValid() && m_stats_clock.elapsed() < STATS_AT_LEAST_MS))
 	{
 		return;
 	}
+	m_stats_clock.start();
 	m_lobby->stats(lobbyVersion(), [this](Na2Lobby::Result<Na2Lobby::Counts> result) {
 		if (m_search != Search::Idle || !result.value)
 			return;

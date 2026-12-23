@@ -31,7 +31,7 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: |
           npm install --no-audit --no-fund wrangler
-          npx wrangler dev --var ALLOW_PRIVATE:1 --ip 127.0.0.1 --port 8787 --show-interactive-dev-session=false > wrangler.log 2>&1 &
+          npx wrangler dev --var ALLOW_PRIVATE:1 --var COUNTS_TTL:0 --ip 127.0.0.1 --port 8787 --show-interactive-dev-session=false > wrangler.log 2>&1 &
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8787/ && break; sleep 1; done
       - name: Test
         run: node test.mjs || { cat wrangler.log; exit 1; }
@@ -138,3 +138,9 @@ jobs:
       - name: Test the package
         shell: pwsh
         run: ./tools/na2/test-package.ps1
+
+      # The match search client on Windows (WinHTTP) against the meeting point on the local Workers runtime:
+      # every kind of request, and the one the server holds for 20 seconds.
+      - name: Test the match search client
+        shell: pwsh
+        run: ./tools/na2/test-lobby-client.ps1

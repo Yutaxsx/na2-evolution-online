@@ -22,7 +22,7 @@ Or with the command line: put the id of your D1 database into `wrangler.jsonc` a
 
 ## What it stores
 
-Per waiting or playing room, until at most 90 seconds after the host's last sign of life: the public
+Per waiting or playing room, until at most 5 minutes after the host's last sign of life: the public
 address and UDP port of both games, their addresses inside the home network (only passed on to a player
 with the same public address), the room settings and a hash of the host's token. For rate limits: a hash
 of the client address, for at most an hour. Nothing is logged by the script.
@@ -32,15 +32,37 @@ direct connection needs. Nobody else gets addresses from this server.
 
 ## Limits of the free plan
 
-100,000 requests and 100,000 database row writes per day (December 2026). A waiting player writes about 6
-rows per minute, a running match 3; the start window asks once a minute whether somebody waits.
+100,000 requests and 100,000 database row writes per day (December 2026); past that the server answers
+errors until midnight UTC, and the search tells the player it could not reach the server.
+
+To stay far below that, a waiting player does not ask again and again. Its request is held by the server
+until somebody joins or 25 seconds are over (long polling), with a space sent every 2.5 seconds so that
+nothing on the way closes the quiet connection. What a player costs:
+
+| | requests | rows written |
+|---|---|---|
+| waiting, per hour | about 145 | about 145 |
+| finding a match (both players together) | about 5 | about 5 |
+| a running match, per hour | 30 | 30 |
+| the start window, while the player is at it | 1 per minute | 0 |
+
+That is roughly 690 hours of waiting per day, all players together. A program that finds its held
+requests cut on the way (some proxies do that) holds them for a shorter time by itself, down to asking
+every 2 seconds; an older server that does not hold requests is asked every 2 seconds too.
 
 ## Test
 
 ```
 npm install wrangler
-npx wrangler dev --var ALLOW_PRIVATE:1      # local server on http://127.0.0.1:8787
-node test.mjs                               # in a second terminal
+npx wrangler dev --var ALLOW_PRIVATE:1 --var COUNTS_TTL:0     # local server on http://127.0.0.1:8787
+node test.mjs                                                 # in a second terminal
 ```
 
 `ALLOW_PRIVATE` accepts private addresses (tests on one PC or in a LAN); never set it on the real server.
+`COUNTS_TTL:0` counts the waiting players anew for every request, as the tests expect (normally the
+numbers are shared for 15 seconds).
+
+The program can test its own side against such a server: with `LobbyUrl = http://127.0.0.1:8787` and
+`LobbySelfTest = 20` under `[Launcher]` in `inis/PCSX2.ini` it runs every kind of request once, among them
+a request held for 20 seconds, and writes the result to `logs/lobbytest.txt`. The automatic build does
+this on Windows (`tools/na2/test-lobby-client.ps1`).

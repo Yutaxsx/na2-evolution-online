@@ -1,5 +1,6 @@
 // Checks a running lobby: node test.mjs [url]   (default http://127.0.0.1:8787, started with
-// "wrangler dev --var ALLOW_PRIVATE:1"). Uses its own game version values, so it does not meet real players.
+// "wrangler dev --var ALLOW_PRIVATE:1 --var COUNTS_TTL:0"). Uses its own game version values, so it does
+// not meet real players.
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { randomBytes } from "node:crypto";
 
@@ -20,6 +21,7 @@ const quick = (v, ip, port, more = {}) => post({ action: "quick", ver: v, ip, po
 let v = ver();
 const a = await quick(v, "8.8.4.4", 7000, { lan: "192.168.0.10:7000" });
 check(a.ok && a.role === "host" && /^[0-9a-f]{16}$/.test(a.id) && /^[0-9a-f]{64}$/.test(a.token), "first player becomes the host");
+check(a.waiting === 1 && a.others >= 0 && a.playing >= 0, "and is told how many players wait and play");
 let hb = await post({ action: "heartbeat", id: a.id, token: a.token });
 check(hb.ok && hb.status === "open" && hb.waiting === 1 && !hb.guest_address, "heartbeat: still waiting, one player waits");
 const other = await post({ action: "heartbeat", id: a.id, token: "0".repeat(64) });
@@ -85,6 +87,55 @@ check(pub1.role === "host" && pub2.role === "join" && pub2.lan === undefined, "a
 await post({ action: "close", id: pub1.id, token: pub1.token });
 check((await post({ action: "nope" })).status === 400, "unknown action refused");
 check((await fetch(url, { method: "PUT" })).status === 405, "wrong method refused");
+
+// A waiting host's heartbeat is held instead of being repeated (long polling).
+const held = async (form) => {
+	const start = Date.now();
+	const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", "CF-Connecting-IP": client }, body: new URLSearchParams(form) });
+	const reader = r.body.getReader();
+	let text = "", first = -1;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (first < 0) first = Date.now() - start;
+		text += new TextDecoder().decode(value);
+	}
+	return { http: r.status, first, took: Date.now() - start, text, json: JSON.parse(text) };
+};
+v = ver();
+const w = await quick(v, "8.8.4.4", 7000);
+let t = await held({ action: "heartbeat", id: w.id, token: w.token, wait: 4 });
+check(t.http === 200 && t.json.ok && t.json.status === "open" && t.took >= 3500 && t.took < 6500,
+	`held heartbeat: nobody came, answered when the time was over (${t.took} ms)`);
+check(t.first >= 0 && t.first < 1500 && /^ +\{/.test(t.text), `held heartbeat: a sign of life goes out at once (${t.first} ms) and now and then`);
+let joined = 0;
+const waking = held({ action: "heartbeat", id: w.id, token: w.token, wait: 25 });
+await new Promise((r) => setTimeout(r, 1000));
+const w2 = await quick(v, "1.1.1.1", 40123);
+joined = Date.now();
+t = await waking;
+check(w2.role === "join" && t.json.status === "playing" && t.json.guest_address === "1.1.1.1" && t.json.guest_port === 40123 &&
+	Date.now() - joined < 4000, `held heartbeat: answered ${Date.now() - joined} ms after a player joined, with that player's address`);
+t = await held({ action: "heartbeat", id: w.id, token: w.token, wait: 25 });
+check(t.json.status === "playing" && t.took < 1500, "a room in a match is never held");
+await post({ action: "reopen", id: w.id, token: w.token });
+const closing = held({ action: "heartbeat", id: w.id, token: w.token, wait: 25 });
+await new Promise((r) => setTimeout(r, 1000));
+await post({ action: "close", id: w.id, token: w.token });
+const closedAt = Date.now();
+t = await closing;
+check(t.json.ok === false && t.json.code === "gone" && Date.now() - closedAt < 4000, `held heartbeat: ends ${Date.now() - closedAt} ms after the room was closed`);
+const w3 = await quick(v, "8.8.4.4", 7000);
+check((await post({ action: "heartbeat", id: w3.id, token: w3.token, wait: 26 })).status === 400, "a wait that is too long is refused");
+// A client that leaves in the middle (program closed, connection lost) must not keep the server busy or break it.
+const gone = new AbortController();
+const left = fetch(url, { method: "POST", signal: gone.signal, headers: { "Content-Type": "application/x-www-form-urlencoded", "CF-Connecting-IP": client },
+	body: new URLSearchParams({ action: "heartbeat", id: w3.id, token: w3.token, wait: 25 }) }).then((r) => r.text()).catch(() => "aborted");
+await new Promise((r) => setTimeout(r, 1200));
+gone.abort();
+check((await left) === "aborted" && (await post({ action: "heartbeat", id: w3.id, token: w3.token })).status === "open",
+	"a held heartbeat whose client left does no harm");
+await post({ action: "close", id: w3.id, token: w3.token });
 
 // Many players at the same moment: everybody ends up in a pair, nobody twice.
 v = ver();

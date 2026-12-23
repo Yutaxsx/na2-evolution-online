@@ -3,22 +3,51 @@
 
 #include "Na2Lobby.h"
 
+#include "pcsx2/Config.h"
 #include "pcsx2/Host.h"
 
+#include "common/Console.h"
+#include "common/FileSystem.h"
 #include "common/HTTPDownloader.h"
+#include "common/Path.h"
+#include "common/ProgressCallback.h"
 
 #include "BuildVersion.h"
 
 #include "fmt/format.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QTimer>
 
 #include <algorithm>
 
 static constexpr int PROTOCOL = 1;
+static constexpr float TIMEOUT = 8.0f;
+// A held heartbeat is given up this long after the server should have answered.
+static constexpr float HELD_TIMEOUT = static_cast<float>(Na2Lobby::MAX_HOLD) + 12.0f;
+
+namespace
+{
+	/// The only use of the downloader's progress interface here: a request can be dropped through it.
+	class CancelFlag final : public BaseProgressCallback
+	{
+	public:
+		void Cancel() { m_cancelled = true; }
+
+		void SetTitle(const char*) override {}
+		void DisplayError(const char*) override {}
+		void DisplayWarning(const char*) override {}
+		void DisplayInformation(const char*) override {}
+		void DisplayDebugMessage(const char*) override {}
+		void ModalError(const char*) override {}
+		bool ModalConfirmation(const char*) override { return false; }
+		void ModalInformation(const char*) override {}
+	};
+} // namespace
 
 static bool Matches(const QString& s, const char* pattern)
 {
@@ -79,14 +108,25 @@ Na2Lobby::Na2Lobby(QObject* parent)
 	: QObject(parent)
 {
 	// No OS details in the user agent, only the program and its version.
-	m_http = HTTPDownloader::Create(fmt::format("NA2EvolutionOnline/{}", std::string_view(BuildVersion::GitHash).substr(0, 8)));
+	const std::string agent = fmt::format("NA2EvolutionOnline/{}", std::string_view(BuildVersion::GitHash).substr(0, 8));
+	m_http = HTTPDownloader::Create(agent);
 	if (m_http)
-		m_http->SetTimeout(8.0f);
+		m_http->SetTimeout(TIMEOUT);
+	m_http_held = HTTPDownloader::Create(agent);
+	if (m_http_held)
+		m_http_held->SetTimeout(HELD_TIMEOUT);
 	m_poll = new QTimer(this);
 	m_poll->setInterval(30);
 	connect(m_poll, &QTimer::timeout, this, [this]() {
-		m_http->PollRequests();
-		if (!m_http->HasAnyRequests())
+		bool any = false;
+		for (HTTPDownloader* http : {m_http.get(), m_http_held.get()})
+		{
+			if (!http)
+				continue;
+			http->PollRequests();
+			any = any || http->HasAnyRequests();
+		}
+		if (!any)
 			m_poll->stop();
 	});
 }
@@ -102,26 +142,35 @@ std::string Na2Lobby::GetUrl()
 	return url;
 }
 
-void Na2Lobby::send(const std::string& form, bool get, Reply reply)
+void Na2Lobby::send(const std::string& form, bool get, Reply reply, bool held)
 {
 	const std::string url = GetUrl();
-	if (!m_http || url.empty())
+	HTTPDownloader* const http = held ? m_http_held.get() : m_http.get();
+	if (!http || url.empty())
 	{
 		QTimer::singleShot(0, this, [reply]() { reply(-1, {}); });
 		return;
 	}
+	// A held request can be dropped (search cancelled, program closing); the others take a moment anyway.
+	std::shared_ptr<CancelFlag> cancel;
+	if (held)
+	{
+		cancel = std::make_shared<CancelFlag>();
+		std::erase_if(m_held, [](const std::weak_ptr<ProgressCallback>& flag) { return flag.expired(); });
+		m_held.push_back(cancel);
+	}
 	// Handed on after PollRequests() has returned: a reply may open a message box, whose event loop runs the
 	// poll timer again, and a nested PollRequests() corrupts the downloader's request list.
-	auto callback = [this, reply](s32 status, const std::string&, HTTPDownloader::Request::Data data) {
+	auto callback = [this, reply, cancel](s32 status, const std::string&, HTTPDownloader::Request::Data data) {
 		QByteArray body;
 		if (status >= 0)
 			body = QByteArray(reinterpret_cast<const char*>(data.data()), static_cast<qsizetype>(std::min<size_t>(data.size(), 64 * 1024)));
 		QTimer::singleShot(0, this, [reply, status, body = std::move(body)]() { reply(status, body); });
 	};
 	if (get)
-		m_http->CreateRequest(url + "?" + form, std::move(callback));
+		http->CreateRequest(url + "?" + form, std::move(callback), cancel.get());
 	else
-		m_http->CreatePostRequest(url, form, std::move(callback));
+		http->CreatePostRequest(url, form, std::move(callback), cancel.get());
 	if (!m_poll->isActive())
 		m_poll->start();
 }
@@ -178,6 +227,7 @@ void Na2Lobby::quick(const std::string& ver, const std::string& ip, int port, co
 			{
 				q.token = obj->value(QStringLiteral("token")).toString();
 				valid = valid && Matches(q.token, "^[0-9a-f]{64}$");
+				q.counts = ReadCounts(*obj);
 			}
 			else
 			{
@@ -204,30 +254,51 @@ void Na2Lobby::quick(const std::string& ver, const std::string& ip, int port, co
 	});
 }
 
-void Na2Lobby::heartbeat(const QString& id, const QString& token, const std::string& ip, int port, const std::string& lan,
+void Na2Lobby::heartbeat(const QString& id, const QString& token, const std::string& ip, int port, const std::string& lan, int hold,
 	std::function<void(Result<Heartbeat>)> done)
 {
-	send(fmt::format("action=heartbeat&id={}&token={}{}", id.toStdString(), token.toStdString(), AddressFields(ip, port, lan)), false,
-		[done](int status, const QByteArray& body) {
-			Result<Heartbeat> result;
-			const std::optional<QJsonObject> obj = Parse(status, body, &result.code);
-			if (obj)
+	hold = std::clamp(hold, 0, MAX_HOLD);
+	std::string form = fmt::format("action=heartbeat&id={}&token={}{}", id.toStdString(), token.toStdString(), AddressFields(ip, port, lan));
+	if (hold > 0)
+		form += fmt::format("&wait={}", hold);
+	Reply reply = [done](int status, const QByteArray& body) {
+		Result<Heartbeat> result;
+		const std::optional<QJsonObject> obj = Parse(status, body, &result.code);
+		if (obj)
+		{
+			Heartbeat hb;
+			hb.playing = obj->value(QStringLiteral("status")).toString() == QStringLiteral("playing");
+			hb.counts = ReadCounts(*obj);
+			// The joiner's address goes only to the game (hole punching); it is not shown or stored.
+			const std::string guest_ip = IPv4(obj->value(QStringLiteral("guest_address")));
+			const std::optional<int> guest_port = IntIn(obj->value(QStringLiteral("guest_port")), 1024, 65535);
+			if (!guest_ip.empty() && guest_port)
 			{
-				Heartbeat hb;
-				hb.playing = obj->value(QStringLiteral("status")).toString() == QStringLiteral("playing");
-				hb.counts = ReadCounts(*obj);
-				// The joiner's address goes only to the game (hole punching); it is not shown or stored.
-				const std::string guest_ip = IPv4(obj->value(QStringLiteral("guest_address")));
-				const std::optional<int> guest_port = IntIn(obj->value(QStringLiteral("guest_port")), 1024, 65535);
-				if (!guest_ip.empty() && guest_port)
-				{
-					hb.guest = fmt::format("{}:{}", guest_ip, *guest_port);
-					hb.guest_lan = Address(obj->value(QStringLiteral("guest_lan")));
-				}
-				result.value = std::move(hb);
+				hb.guest = fmt::format("{}:{}", guest_ip, *guest_port);
+				hb.guest_lan = Address(obj->value(QStringLiteral("guest_lan")));
 			}
-			done(std::move(result));
-		});
+			result.value = std::move(hb);
+		}
+		done(std::move(result));
+	};
+	send(form, false, std::move(reply), hold > 0);
+}
+
+void Na2Lobby::cancelHeld()
+{
+	bool any = false;
+	for (const std::weak_ptr<ProgressCallback>& weak : m_held)
+	{
+		if (const std::shared_ptr<ProgressCallback> flag = weak.lock())
+		{
+			static_cast<CancelFlag*>(flag.get())->Cancel();
+			any = true;
+		}
+	}
+	m_held.clear();
+	// Closes the connections now. The answers ("net") are handed on later, as all answers are.
+	if (any && m_http_held)
+		m_http_held->PollRequests();
 }
 
 void Na2Lobby::stats(const std::string& ver, std::function<void(Result<Counts>)> done)
@@ -253,8 +324,142 @@ void Na2Lobby::close(const QString& id, const QString& token)
 
 void Na2Lobby::flush()
 {
+	cancelHeld();
 	if (m_http)
 		m_http->WaitForAllRequests();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Self-test
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+	class SelfTest final : public QObject
+	{
+	public:
+		SelfTest(QObject* parent, int hold)
+			: QObject(parent)
+			, m_hold(std::clamp(hold, 3, Na2Lobby::MAX_HOLD))
+			, m_host(new Na2Lobby(this))
+			, m_joiner(new Na2Lobby(this))
+		{
+			// Its own "game version": meets nobody else.
+			QByteArray ver;
+			for (int i = 0; i < 5; i++)
+				ver += QByteArray::number(QRandomGenerator::global()->generate(), 16).rightJustified(8, '0');
+			m_ver = ver.toStdString();
+			QTimer::singleShot((m_hold * 3 + 60) * 1000, this, [this]() {
+				step("finished in time", false);
+				finish();
+			});
+			stats();
+		}
+
+	private:
+		void step(const char* what, bool ok, const QString& detail = QString())
+		{
+			if (m_done)
+				return;
+			m_failed = m_failed || !ok;
+			m_lines += QStringLiteral("%1 %2%3").arg(ok ? QStringLiteral("ok  ") : QStringLiteral("FAIL"), QString::fromLatin1(what),
+				detail.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(detail));
+			Console.WriteLn("LOBBYTEST %s", m_lines.back().toUtf8().constData());
+		}
+
+		void finish()
+		{
+			if (m_done)
+				return;
+			m_done = true;
+			m_lines += QStringLiteral("LOBBYTEST RESULT: %1").arg(m_failed ? QStringLiteral("FAILED") : QStringLiteral("OK"));
+			Console.WriteLn("%s", m_lines.back().toUtf8().constData());
+			const std::string path = Path::Combine(EmuFolders::Logs, "lobbytest.txt");
+			FileSystem::WriteStringToFile(path.c_str(), (m_lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toStdString());
+		}
+
+		static QString describe(const QString& code, qint64 ms) { return QStringLiteral("%1%2 ms").arg(code.isEmpty() ? QString() : code + QStringLiteral(", ")).arg(ms); }
+
+		void stats()
+		{
+			m_host->stats(m_ver, [this](Na2Lobby::Result<Na2Lobby::Counts> r) {
+				step("stats", r.value.has_value(), r.code);
+				m_host->quick(m_ver, "10.201.0.1", 7000, "192.168.0.10:7000", 2, 7, true, {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
+					step("first player becomes the host", q.value && q.value->host, q.code);
+					if (!q.value || !q.value->host)
+						return finish();
+					m_room = *q.value;
+					heldFullTime();
+				});
+			});
+		}
+
+		void heldFullTime()
+		{
+			m_clock.start();
+			m_host->heartbeat(m_room.id, m_room.token, "10.201.0.1", 7000, std::string(), m_hold, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
+				const qint64 took = m_clock.elapsed();
+				step("held heartbeat: answered when its time was over",
+					r.value && !r.value->playing && took >= (m_hold - 1) * 1000 && took < (m_hold + 6) * 1000, describe(r.code, took));
+				heldUntilJoin();
+			});
+		}
+
+		void heldUntilJoin()
+		{
+			m_clock.start();
+			m_host->heartbeat(m_room.id, m_room.token, "10.201.0.1", 7000, std::string(), m_hold, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
+				const qint64 took = m_clock.elapsed();
+				step("held heartbeat: answered when a player joined, with that player's address",
+					r.value && r.value->playing && r.value->guest == "10.201.0.2:7001" && took >= 2000 && took < 2000 + 5000, describe(r.code, took));
+				m_host->reopen(m_room.id, m_room.token);
+				QTimer::singleShot(1500, this, [this]() { heldCancelled(); });
+			});
+			QTimer::singleShot(2000, this, [this]() {
+				m_joiner->quick(m_ver, "10.201.0.2", 7001, std::string(), 0, 1, true, {}, [this](Na2Lobby::Result<Na2Lobby::Quick> q) {
+					const bool ok = q.value && !q.value->host && q.value->address == "10.201.0.1:7000" && q.value->delay == 2 &&
+					                q.value->rollback == 7 && q.value->id == m_room.id;
+					step("second player joins and gets the host's address and settings", ok, q.code);
+				});
+			});
+		}
+
+		void heldCancelled()
+		{
+			m_clock.start();
+			m_host->heartbeat(m_room.id, m_room.token, "10.201.0.1", 7000, std::string(), m_hold, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
+				const qint64 took = m_clock.elapsed();
+				step("held heartbeat: dropped at once when cancelled", !r.value && r.code == QStringLiteral("net") && took >= 1900 && took < 3500,
+					describe(r.code, took));
+				m_host->close(m_room.id, m_room.token);
+				QTimer::singleShot(1500, this, [this]() { closed(); });
+			});
+			QTimer::singleShot(2000, this, [this]() { m_host->cancelHeld(); });
+		}
+
+		void closed()
+		{
+			m_host->heartbeat(m_room.id, m_room.token, std::string(), 0, std::string(), 0, [this](Na2Lobby::Result<Na2Lobby::Heartbeat> r) {
+				step("closed room is gone", !r.value && r.code == QStringLiteral("gone"), r.code);
+				finish();
+			});
+		}
+
+		const int m_hold;
+		Na2Lobby* m_host;
+		Na2Lobby* m_joiner;
+		std::string m_ver;
+		Na2Lobby::Quick m_room;
+		QElapsedTimer m_clock;
+		QStringList m_lines;
+		bool m_failed = false;
+		bool m_done = false;
+	};
+} // namespace
+
+void Na2Lobby::StartSelfTest(QObject* parent, int hold)
+{
+	new SelfTest(parent, hold);
 }
 
 #include "moc_Na2Lobby.cpp"

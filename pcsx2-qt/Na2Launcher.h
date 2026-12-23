@@ -42,6 +42,7 @@ public:
 protected:
 	void closeEvent(QCloseEvent* event) override;
 	void showEvent(QShowEvent* event) override;
+	bool event(QEvent* event) override;
 
 private:
 	/// Where a match search stands.
@@ -78,7 +79,12 @@ private:
 	void cancelSearch(const QString& message = QString());
 	void tick();
 	void ask();
+	/// Starts the host's heartbeats anew, the first one in `first_ms`.
+	void startHeartbeat(int first_ms);
+	void stopHeartbeat();
 	void sendHeartbeat();
+	/// When the next heartbeat goes out, by what the search is doing now. `took`: how long the last one took.
+	void scheduleHeartbeat(qint64 took, bool failed);
 	void bootFound(const std::string& spec);
 	/// Watches a running online session: connected, failed, or the found player never came through.
 	void monitor();
@@ -86,6 +92,8 @@ private:
 	QString lobbyMessage(const QString& code) const;
 	void updateSearchText();
 	void pollStats();
+	/// The player is at this window (it got the focus, the mouse came in).
+	void noteActivity();
 
 	bool m_portuguese = false;
 	bool m_busy = false;
@@ -114,7 +122,9 @@ private:
 	// Match search.
 	Na2Lobby* m_lobby = nullptr;
 	QTimer* m_tick = nullptr; // 50 ms while the search socket is open
-	QTimer* m_heartbeat = nullptr; // host: keeps the room, learns about the joiner
+	QTimer* m_heartbeat = nullptr; // host: keeps the room, learns about the joiner (one shot, set after each answer)
+	int m_heartbeat_chain = 0; // answers of an earlier chain of heartbeats set nothing
+	int m_hold = Na2Lobby::MAX_HOLD; // seconds the server may hold a waiting host's heartbeat; 0 = ask every 2 s
 	QTimer* m_monitor = nullptr; // while an online game runs
 	QTimer* m_stats_timer = nullptr; // who waits, while this window is idle
 	Search m_search = Search::Idle;
@@ -134,6 +144,8 @@ private:
 	QElapsedTimer m_search_clock;
 	QElapsedTimer m_step_clock;
 	QElapsedTimer m_boot_clock;
+	QElapsedTimer m_activity_clock; // since the player last was at this window
+	QElapsedTimer m_stats_clock; // since the numbers of waiting players were last asked for
 	qint64 m_shown_seconds = 0;
 
 	// The running game.

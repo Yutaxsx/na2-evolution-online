@@ -8,9 +8,10 @@
 //
 //   POST action=quick      ver, ip, port, [lan], delay, rollback, [hidden], [avoid]
 //                          -> role "join": id, address, port, [lan], delay, rollback
-//                          -> role "host": id, token
-//   POST action=heartbeat  id, token, [ip], [port], [lan]
+//                          -> role "host": id, token, waiting, others, playing
+//   POST action=heartbeat  id, token, [ip], [port], [lan], [wait]
 //                          -> status, [guest_address, guest_port, guest_lan], waiting, others, playing
+//                          wait: seconds (up to 25) the answer may be held back while nobody joined
 //   POST action=reopen     id, token      the joiner never connected: wait again
 //   POST action=close      id, token
 //   GET  action=stats      [ver]          -> waiting, others, playing
@@ -20,14 +21,21 @@
 // servers see it (the HTTP request may arrive over IPv6, the game is IPv4 only). lan: the address inside
 // the home network; it is passed on only to a player with the same public IP address.
 //
-// Stored per room, until at most 90 s after the host's last heartbeat: those addresses, the settings, a
+// A waiting host does not ask again and again: its heartbeat is held until a joiner comes or "wait" is over
+// (long polling), which is what keeps the number of requests low. While it is held a space goes out every
+// few seconds, so nothing on the way takes the silent connection for a dead one; the JSON follows at the end.
+//
+// Stored per room, until at most 5 min after the host's last heartbeat: those addresses, the settings, a
 // hash of the host's token. Rate limits keep a hash of the client address for at most an hour. Nothing is
 // logged. Every value from a client is checked against a fixed format; all queries use bound parameters.
 
 const PROTOCOL = 1;
-const OPEN_TIMEOUT = 30; // seconds without heartbeat until a waiting room is gone
-const PLAYING_TIMEOUT = 90; // same for a room in a match
-const TOUCH_EVERY = 10; // a heartbeat writes to the database at most this often (seconds)
+const OPEN_TIMEOUT = 45; // seconds without heartbeat until a waiting room is gone
+const PLAYING_TIMEOUT = 300; // same for a room in a match
+const TOUCH_EVERY = 10; // a heartbeat that is not held writes to the database at most this often (seconds)
+const MAX_WAIT = 25; // longest time a heartbeat is held (seconds)
+const WAIT_STEP = 2500; // how often a held heartbeat looks at its room and sends its sign of life (ms)
+const COUNTS_TTL = 15; // the numbers of waiting players are counted at most this often (seconds)
 const MAX_ROOMS = 500;
 // Requests per client address and window: [limit, seconds]. Each "quick" can reveal one host address.
 const LIMITS = { quick: [40, 600] };
@@ -50,19 +58,22 @@ const SCHEMA = [
 ];
 
 let schemaReady = null;
+let countsCache = null; // { at, rows }: kept by this instance of the Worker only
+
+const HEADERS = {
+	"Content-Type": "application/json; charset=utf-8",
+	// no-transform: nothing on the way may collect (compress) the signs of life of a held answer.
+	"Cache-Control": "no-store, no-transform",
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+};
 
 function reply(status, body) {
-	return new Response(JSON.stringify({ ...body, protocol: PROTOCOL }), {
-		status,
-		headers: {
-			"Content-Type": "application/json; charset=utf-8",
-			"Cache-Control": "no-store",
-			"X-Content-Type-Options": "nosniff",
-			"Referrer-Policy": "no-referrer",
-			"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-		},
-	});
+	return new Response(JSON.stringify({ ...body, protocol: PROTOCOL }), { status, headers: HEADERS });
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class Refusal extends Error {
 	constructor(status, code, message) {
@@ -168,15 +179,25 @@ async function cleanup(env, now) {
 	]);
 }
 
+/// waiting: with the same version (and room code); others: with another one, public searches only;
+/// playing: matches. Counting reads the whole table, so the result is shared for a few seconds.
 async function counts(env, ver, now) {
-	const row = await env.DB.prepare(
-		`SELECT
-			COALESCE(SUM(status = 'open' AND ver = ?1 AND last_seen >= ?2), 0) AS waiting,
-			COALESCE(SUM(status = 'open' AND ver <> ?1 AND hidden = 0 AND last_seen >= ?2), 0) AS others,
-			COALESCE(SUM(status = 'playing' AND last_seen >= ?3), 0) AS playing
-		 FROM rooms`
-	).bind(ver || "", now - OPEN_TIMEOUT, now - PLAYING_TIMEOUT).first();
-	return { waiting: row.waiting, others: row.others, playing: row.playing };
+	const ttl = env.COUNTS_TTL === undefined ? COUNTS_TTL : Number(env.COUNTS_TTL) || 0;
+	if (!countsCache || now < countsCache.at || now - countsCache.at >= ttl) {
+		const result = await env.DB.prepare(
+			`SELECT ver, hidden, status, COUNT(*) AS n FROM rooms
+			 WHERE (status = 'open' AND last_seen >= ?1) OR (status = 'playing' AND last_seen >= ?2)
+			 GROUP BY ver, hidden, status`
+		).bind(now - OPEN_TIMEOUT, now - PLAYING_TIMEOUT).all();
+		countsCache = { at: now, rows: result.results };
+	}
+	let waiting = 0, others = 0, playing = 0;
+	for (const row of countsCache.rows) {
+		if (row.status === "playing") playing += row.n;
+		else if (row.ver === (ver || "")) waiting += row.n;
+		else if (!row.hidden) others += row.n;
+	}
+	return { waiting, others, playing };
 }
 
 async function ownedRoom(env, p) {
@@ -232,33 +253,75 @@ async function quick(env, request, p, now) {
 				   AND (SELECT COUNT(*) FROM rooms) < ${MAX_ROOMS}`
 			).bind(...who, lan, now, id, await sha256(token), hidden, delay, rollback),
 		]);
-		if (created[1].meta.changes === 1) return reply(200, { ok: true, role: "host", id, token });
+		if (created[1].meta.changes === 1) return reply(200, { ok: true, role: "host", id, token, ...(await counts(env, ver, now)) });
 	}
 	fail(503, "busy", "the lobby is busy, try again");
 }
 
-async function heartbeat(env, request, p, now) {
-	const room = await ownedRoom(env, p);
-	// The game's socket may get another public address while it waits (the router's choice): only what the
-	// game itself reports counts here, never where this request came from.
-	const ip = p.get("ip") ? publicIp(p, request, env) : room.host_ip;
-	const port = intParam(p, "port", 1024, 65535, true) || room.host_port;
-	const lan = lanParam(p) || room.host_lan;
-	// Mostly reads: the database is only written when the address changed or the last write is old.
-	if (ip !== room.host_ip || port !== room.host_port || lan !== room.host_lan || room.last_seen <= now - TOUCH_EVERY) {
-		await env.DB.prepare("UPDATE rooms SET last_seen = ?1, host_ip = ?2, host_port = ?3, host_lan = ?4 WHERE id = ?5")
-			.bind(now, ip, port, lan, room.id).run();
-	}
+async function heartbeatBody(env, room, ip, now) {
 	const body = { ok: true, status: room.status, ...(await counts(env, room.ver, now)) };
 	if (room.status === "playing" && room.guest_ip) {
 		body.guest_address = room.guest_ip;
 		body.guest_port = room.guest_port;
 		if (room.guest_ip === ip && room.guest_lan) body.guest_lan = room.guest_lan;
 	}
-	return reply(200, body);
+	return body;
 }
 
-async function handle(request, env) {
+async function heartbeat(env, request, p, now, ctx) {
+	let room = await ownedRoom(env, p);
+	const wait = intParam(p, "wait", 0, MAX_WAIT, true) || 0;
+	// The game's socket may get another public address while it waits (the router's choice): only what the
+	// game itself reports counts here, never where this request came from.
+	const ip = p.get("ip") ? publicIp(p, request, env) : room.host_ip;
+	const port = intParam(p, "port", 1024, 65535, true) || room.host_port;
+	const lan = lanParam(p) || room.host_lan;
+	const held = wait > 0 && room.status === "open";
+	// Mostly reads: the database is only written when the address changed, the last write is old, or the
+	// answer is held (then this is the room's only sign of life until the next heartbeat).
+	if (held || ip !== room.host_ip || port !== room.host_port || lan !== room.host_lan || room.last_seen <= now - TOUCH_EVERY) {
+		await env.DB.prepare("UPDATE rooms SET last_seen = ?1, host_ip = ?2, host_port = ?3, host_lan = ?4 WHERE id = ?5")
+			.bind(now, ip, port, lan, room.id).run();
+	}
+	if (!held) return reply(200, await heartbeatBody(env, room, ip, now));
+
+	// Held: the answer starts now and ends when somebody took the room, the room is gone, or the time is
+	// over. Always status 200; a refusal is in the JSON, as everywhere.
+	const { readable, writable } = new TransformStream();
+	const writer = writable.getWriter();
+	const encoder = new TextEncoder();
+	const work = (async () => {
+		let body;
+		try {
+			const end = Date.now() + wait * 1000;
+			while (room.status === "open" && Date.now() < end) {
+				// White space before a JSON value is allowed. If the host is gone this fails and the work ends.
+				await writer.write(encoder.encode(" "));
+				await sleep(Math.max(Math.min(WAIT_STEP, end - Date.now()), 0));
+				const fresh = await env.DB.prepare("SELECT status, guest_ip, guest_port, guest_lan FROM rooms WHERE id = ?1")
+					.bind(room.id).first();
+				if (!fresh) {
+					body = { ok: false, code: "gone", error: "room not found" };
+					break;
+				}
+				room = { ...room, ...fresh };
+			}
+			if (!body) body = await heartbeatBody(env, room, ip, Math.floor(Date.now() / 1000));
+		} catch (e) {
+			body = { ok: false, code: "server", error: "server error" };
+		}
+		try {
+			await writer.write(encoder.encode(JSON.stringify({ ...body, protocol: PROTOCOL })));
+			await writer.close();
+		} catch (e) {
+			// The host closed the connection: nothing to tell anybody.
+		}
+	})();
+	ctx.waitUntil(work);
+	return new Response(readable, { status: 200, headers: HEADERS });
+}
+
+async function handle(request, env, ctx) {
 	const url = new URL(request.url);
 	if (!env.DB) fail(500, "config", "server not configured: bind a D1 database as DB");
 	if (!schemaReady) schemaReady = env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql))).catch((e) => { schemaReady = null; throw e; });
@@ -279,7 +342,7 @@ async function handle(request, env) {
 		case "quick":
 			return quick(env, request, p, now);
 		case "heartbeat":
-			return heartbeat(env, request, p, now);
+			return heartbeat(env, request, p, now, ctx);
 		case "reopen": {
 			// The host's game saw no connection from the joiner: wait for the next player.
 			const room = await ownedRoom(env, p);
@@ -299,9 +362,9 @@ async function handle(request, env) {
 }
 
 export default {
-	async fetch(request, env) {
+	async fetch(request, env, ctx) {
 		try {
-			return await handle(request, env);
+			return await handle(request, env, ctx);
 		} catch (e) {
 			if (e instanceof Refusal) return reply(e.status, { ok: false, code: e.code, error: e.message });
 			// No details in the reply: they can name tables or internals.
