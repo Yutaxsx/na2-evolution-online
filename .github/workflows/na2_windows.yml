@@ -100,3 +100,7 @@ jobs:
           path: dist
           include-hidden-files: true
           if-no-files-found: error
+
+      - name: Test the package
+        shell: pwsh
+        run: ./tools/na2/test-package.ps1
